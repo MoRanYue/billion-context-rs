@@ -25,7 +25,7 @@ pub(crate) async fn handler(
         )
             .into_response();
     };
-    let Some(status) = state.sessions.status_json(session) else {
+    let Some(status) = state.sessions.status_json(session).await else {
         return (
             StatusCode::NOT_FOUND,
             axum::Json(json!({"error": "unknown session"})),

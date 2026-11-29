@@ -23,6 +23,7 @@ async-stream = "0.3"
 percent-encoding = "2"
 sha2 = "0.10"
 hex = "0.4"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
 billion-context = { version = "0.7.0", path = "../billion-context", features = ["serde"] }
 billion-context-tool = { version = "0.7.0", path = "../billion-context-tool" }
 

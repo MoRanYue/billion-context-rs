@@ -342,7 +342,7 @@ where
                                 // A terminal frame proves the upstream finished
                                 // billing even if the transport closes later.
                                 if let Some(usage) = acc.finish() {
-                                    store.record_usage(&key, fallback_model.as_deref(), usage);
+                                    store.record_usage(&key, fallback_model.as_deref(), usage).await;
                                 }
                                 if let Some(record) = ledger.as_ref() {
                                     let digest = hex::encode(hasher.clone().finalize());
@@ -387,7 +387,7 @@ where
             let digest = hex::encode(hasher.finalize());
             let fields = acc.fields();
             if let Some(usage) = acc.finish() {
-                store.record_usage(&key, fallback_model.as_deref(), usage);
+                store.record_usage(&key, fallback_model.as_deref(), usage).await;
             }
             if let Some(record) = ledger.as_ref() {
                 if let Err(write_err) = record.finish(Finish::success(fields, digest, received)) {
@@ -575,7 +575,7 @@ mod tests {
     async fn completed_stream_records_the_hash_of_received_bytes() {
         let root = std::env::temp_dir().join(format!("bili-usage-stream-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).expect("temp root");
-        let store = Store::with_dir(root.join("sessions"));
+        let store = Store::with_dir(root.join("sessions")).await;
         let record = ledger_test_record(&root);
         record.start().expect("start");
         let chunks = vec![
@@ -631,7 +631,7 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("bili-usage-stream-drop-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).expect("temp root");
-        let store = Store::with_dir(root.join("sessions"));
+        let store = Store::with_dir(root.join("sessions")).await;
         let record = ledger_test_record(&root);
         record.start().expect("start");
         let chunk = Bytes::from_static(b"data: {\"type\":\"content_block_delta\"}\n\n");
@@ -658,7 +658,7 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("bili-usage-stream-err-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).expect("temp root");
-        let store = Store::with_dir(root.join("sessions"));
+        let store = Store::with_dir(root.join("sessions")).await;
         let record = ledger_test_record(&root);
         record.start().expect("start");
         let partial: &[u8] =

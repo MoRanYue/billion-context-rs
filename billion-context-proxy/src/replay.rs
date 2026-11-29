@@ -252,7 +252,7 @@ struct Run {
     stub_has_source_id: bool,
 }
 
-fn artifact_checks(
+async fn artifact_checks(
     store: &Store,
     key: &str,
     converted: &[billion_context::Message],
@@ -272,22 +272,26 @@ fn artifact_checks(
             .as_deref()
             .is_some_and(|r| r.starts_with('m')),
     };
-    let (info, info_outcome, _) = store.tool(
-        key,
-        CONTEXT_LIMIT,
-        "artifact_info",
-        &json!({"artifact_id": meta.artifact_id}),
-    );
+    let (info, info_outcome, _) = store
+        .tool(
+            key,
+            CONTEXT_LIMIT,
+            "artifact_info",
+            &json!({"artifact_id": meta.artifact_id}),
+        )
+        .await;
     if info_outcome == Some("success") && info.contains(&meta.artifact_id) {
         check.info_ok = true;
         check.recovery = Some(format!("info_only:{}", meta.artifact_id));
     }
-    let (search, search_outcome, _) = store.tool(
-        key,
-        CONTEXT_LIMIT,
-        "artifact_search",
-        &json!({"artifact_id": meta.artifact_id, "query": tag, "limit": 1, "max_bytes": 512}),
-    );
+    let (search, search_outcome, _) = store
+        .tool(
+            key,
+            CONTEXT_LIMIT,
+            "artifact_search",
+            &json!({"artifact_id": meta.artifact_id, "query": tag, "limit": 1, "max_bytes": 512}),
+        )
+        .await;
     let Ok(search_json) = serde_json::from_str::<Value>(&search) else {
         return Some(check);
     };
@@ -306,12 +310,14 @@ fn artifact_checks(
     } else {
         check.search_cap_ok = false;
     }
-    let (read, read_outcome, _) = store.tool(
-        key,
-        CONTEXT_LIMIT,
-        "artifact_read",
-        &json!({"artifact_id": meta.artifact_id, "offset": offset, "limit": 512}),
-    );
+    let (read, read_outcome, _) = store
+        .tool(
+            key,
+            CONTEXT_LIMIT,
+            "artifact_read",
+            &json!({"artifact_id": meta.artifact_id, "offset": offset, "limit": 512}),
+        )
+        .await;
     if read_outcome == Some("success") {
         check.read_ok = true;
     }
@@ -324,12 +330,14 @@ fn artifact_checks(
     }
     // Ask for far more than the hard cap; the returned text must still be
     // bounded by the implementation.
-    let (cap_text, cap_outcome, _) = store.tool(
-        key,
-        CONTEXT_LIMIT,
-        "artifact_read",
-        &json!({"artifact_id": meta.artifact_id, "offset": 0, "limit": 10_000_000}),
-    );
+    let (cap_text, cap_outcome, _) = store
+        .tool(
+            key,
+            CONTEXT_LIMIT,
+            "artifact_read",
+            &json!({"artifact_id": meta.artifact_id, "offset": 0, "limit": 10_000_000}),
+        )
+        .await;
     if cap_outcome == Some("success") {
         if let Ok(value) = serde_json::from_str::<Value>(&cap_text) {
             check.read_cap_ok &=
@@ -358,7 +366,7 @@ fn check_tool_pairs(messages: &[Message]) -> bool {
     results.iter().all(|result| calls.contains(result))
 }
 
-fn run_group(fixture: &str, group: Group, run_index: usize) -> Value {
+async fn run_group(fixture: &str, group: Group, run_index: usize) -> Value {
     let dir = std::env::temp_dir().join(format!(
         "bili-replay-{}-{}-{}-{}-{}",
         fixture,
@@ -372,8 +380,8 @@ fn run_group(fixture: &str, group: Group, run_index: usize) -> Value {
     ));
     let store = match group {
         Group::Baseline => Store::new(),
-        Group::A => Store::with_dir_and_policy(dir.clone(), policy_a()),
-        Group::B => Store::with_dir_and_policy(dir.clone(), policy_b()),
+        Group::A => Store::with_dir_and_policy(dir.clone(), policy_a()).await,
+        Group::B => Store::with_dir_and_policy(dir.clone(), policy_b()).await,
     };
     let key = format!("replay-{fixture}-{}-{run_index}", group.name());
     let mut run = Run {
@@ -408,23 +416,27 @@ fn run_group(fixture: &str, group: Group, run_index: usize) -> Value {
         let fixed_overhead =
             (crate::anthropic::estimate_fixed_overhead(&body) as u32).saturating_add(800);
         let prepared = if matches!(group, Group::A) && number == 0 {
-            run.store.prepare_manual_prune(
-                &key,
-                CONTEXT_LIMIT,
-                &converted.messages,
-                raw_input,
-                fixed_overhead,
-                None,
-            )
+            run.store
+                .prepare_manual_prune(
+                    &key,
+                    CONTEXT_LIMIT,
+                    &converted.messages,
+                    raw_input,
+                    fixed_overhead,
+                    None,
+                )
+                .await
         } else {
-            run.store.prepare_with_budget(
-                &key,
-                CONTEXT_LIMIT,
-                &converted.messages,
-                raw_input,
-                fixed_overhead,
-                None,
-            )
+            run.store
+                .prepare_with_budget(
+                    &key,
+                    CONTEXT_LIMIT,
+                    &converted.messages,
+                    raw_input,
+                    fixed_overhead,
+                    None,
+                )
+                .await
         };
         let rebuilt = crate::anthropic::from_core(&prepared.messages, &converted.sidecar);
         let mut wire = body.clone();
@@ -461,7 +473,7 @@ fn run_group(fixture: &str, group: Group, run_index: usize) -> Value {
             }
         }
         for tag in ["BETA-MID-1", "BETA-MID-2"] {
-            if let Some(check) = artifact_checks(&run.store, &key, &converted.messages, tag) {
+            if let Some(check) = artifact_checks(&run.store, &key, &converted.messages, tag).await {
                 if let Some(recovery) = check.recovery {
                     run.artifact_recovery.insert(tag.to_string(), recovery);
                 }
@@ -499,7 +511,7 @@ fn run_group(fixture: &str, group: Group, run_index: usize) -> Value {
             "prune_pruned_items": prepared.prune.as_ref().map(|report| report.pruned_items).unwrap_or(0),
             "projection_bytes": text.len(),
             "prune_items": prepared.pruned_ids.len(),
-            "prune_saved_tokens_est": run.store.status_json(&key)
+            "prune_saved_tokens_est": run.store.status_json(&key).await
                 .and_then(|status| status["compaction"]["prune_saved_tokens_est"].as_u64())
                 .unwrap_or(0),
             "cache_first_changed_byte": changed,
@@ -527,7 +539,11 @@ fn run_group(fixture: &str, group: Group, run_index: usize) -> Value {
         run.previous_projection = Some(text);
     }
 
-    let status = run.store.status_json(&key).unwrap_or_else(|| json!({}));
+    let status = run
+        .store
+        .status_json(&key)
+        .await
+        .unwrap_or_else(|| json!({}));
     let visible_count = run
         .final_visible
         .values()
@@ -585,8 +601,8 @@ fn run_group(fixture: &str, group: Group, run_index: usize) -> Value {
     result
 }
 
-#[test]
-fn anthropic_round_trip_keeps_string_tool_result_body() {
+#[tokio::test]
+async fn anthropic_round_trip_keeps_string_tool_result_body() {
     let large_tool_result = format!("TOOL-BODY-{}\n", "y".repeat(8_000));
     let request = body(vec![
         user("inspect the file"),
@@ -603,15 +619,15 @@ fn anthropic_round_trip_keeps_string_tool_result_body() {
     );
 }
 
-#[test]
-fn phase1_5_replay_baseline_a_b() {
+#[tokio::test]
+async fn phase1_5_replay_baseline_a_b() {
     let fixtures = ["long_code", "huge_tool", "pivot_boundary"];
     let groups = [Group::Baseline, Group::A, Group::B];
     let mut rows = Vec::new();
     for fixture in fixtures {
         for group in groups {
             for run_index in 0..3 {
-                let row = run_group(fixture, group, run_index);
+                let row = run_group(fixture, group, run_index).await;
                 println!("REPLAY_JSON {}", serde_json::to_string(&row).unwrap());
                 rows.push(row);
             }
@@ -780,8 +796,8 @@ fn phase1_5_replay_baseline_a_b() {
     }
 }
 
-#[test]
-fn artifact_write_failure_does_not_create_stub() {
+#[tokio::test]
+async fn artifact_write_failure_does_not_create_stub() {
     let root = std::env::temp_dir().join(format!(
         "bili-replay-failure-{}-{}",
         std::time::SystemTime::now()
@@ -792,7 +808,7 @@ fn artifact_write_failure_does_not_create_stub() {
     ));
     std::fs::create_dir_all(&root).expect("root");
     std::fs::write(root.join("artifacts"), b"not a directory").expect("block artifact dir");
-    let store = Store::with_dir_and_policy(root.clone(), policy_b());
+    let store = Store::with_dir_and_policy(root.clone(), policy_b()).await;
     let mut messages = vec![Message::text("u1", billion_context::Role::User, "run")];
     messages.push(Message::tool_result(
         "m1",
@@ -800,7 +816,9 @@ fn artifact_write_failure_does_not_create_stub() {
         "c1",
         huge("FAIL-INJECT"),
     ));
-    let prepared = store.prepare("failure", CONTEXT_LIMIT, &messages, CONTEXT_LIMIT, None);
+    let prepared = store
+        .prepare("failure", CONTEXT_LIMIT, &messages, CONTEXT_LIMIT, None)
+        .await;
     assert!(prepared.pruned_ids.is_empty());
     let Content::ToolResult { content, .. } = &prepared.messages[1].content else {
         panic!("tool result missing");
@@ -809,8 +827,8 @@ fn artifact_write_failure_does_not_create_stub() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-#[test]
-fn missing_artifact_is_refused() {
+#[tokio::test]
+async fn missing_artifact_is_refused() {
     let root = std::env::temp_dir().join(format!(
         "bili-replay-missing-{}-{}",
         std::time::SystemTime::now()
@@ -819,12 +837,14 @@ fn missing_artifact_is_refused() {
             .as_nanos(),
         std::process::id()
     ));
-    let store = Store::with_dir_and_policy(root.clone(), policy_b());
+    let store = Store::with_dir_and_policy(root.clone(), policy_b()).await;
     let messages = vec![
         Message::text("u1", billion_context::Role::User, "run"),
         Message::tool_result("m1", "Bash", "c1", huge("MISSING-INJECT")),
     ];
-    let prepared = store.prepare("missing", CONTEXT_LIMIT, &messages, CONTEXT_LIMIT, None);
+    let prepared = store
+        .prepare("missing", CONTEXT_LIMIT, &messages, CONTEXT_LIMIT, None)
+        .await;
     assert_eq!(prepared.pruned_ids.len(), 1);
     let meta = store
         .artifact_store()
@@ -836,19 +856,21 @@ fn missing_artifact_is_refused() {
             .join(format!("{}.txt", meta.artifact_id)),
     )
     .expect("remove body");
-    let (text, outcome, _) = store.tool(
-        "missing",
-        CONTEXT_LIMIT,
-        "artifact_read",
-        &json!({"artifact_id": meta.artifact_id, "offset": 0, "limit": 64}),
-    );
+    let (text, outcome, _) = store
+        .tool(
+            "missing",
+            CONTEXT_LIMIT,
+            "artifact_read",
+            &json!({"artifact_id": meta.artifact_id, "offset": 0, "limit": 64}),
+        )
+        .await;
     assert_ne!(outcome, Some("success"));
     assert!(text.contains("unavailable") || text.contains("No such file"));
     let _ = std::fs::remove_dir_all(root);
 }
 
-#[test]
-fn artifact_read_and_search_are_byte_bounded() {
+#[tokio::test]
+async fn artifact_read_and_search_are_byte_bounded() {
     let root = std::env::temp_dir().join(format!(
         "bili-replay-limits-{}-{}",
         std::time::SystemTime::now()
@@ -857,24 +879,28 @@ fn artifact_read_and_search_are_byte_bounded() {
             .as_nanos(),
         std::process::id()
     ));
-    let store = Store::with_dir_and_policy(root.clone(), policy_b());
+    let store = Store::with_dir_and_policy(root.clone(), policy_b()).await;
     let messages = vec![
         Message::text("u1", billion_context::Role::User, "run"),
         Message::tool_result("m1", "Bash", "c1", huge("LIMIT-INJECT")),
     ];
-    let prepared = store.prepare("limits", CONTEXT_LIMIT, &messages, CONTEXT_LIMIT, None);
+    let prepared = store
+        .prepare("limits", CONTEXT_LIMIT, &messages, CONTEXT_LIMIT, None)
+        .await;
     assert_eq!(prepared.pruned_ids.len(), 1);
     let meta = store
         .artifact_store()
         .expect("store")
         .find_by_message_id("m1")
         .expect("artifact");
-    let (read, read_outcome, _) = store.tool(
-        "limits",
-        CONTEXT_LIMIT,
-        "artifact_read",
-        &json!({"artifact_id": meta.artifact_id, "offset": 0, "limit": 10_000_000}),
-    );
+    let (read, read_outcome, _) = store
+        .tool(
+            "limits",
+            CONTEXT_LIMIT,
+            "artifact_read",
+            &json!({"artifact_id": meta.artifact_id, "offset": 0, "limit": 10_000_000}),
+        )
+        .await;
     assert_eq!(read_outcome, Some("success"));
     let read_json: Value = serde_json::from_str(&read).expect("read json");
     assert_eq!(read_json["source_message_id"], "m1");
@@ -884,7 +910,7 @@ fn artifact_read_and_search_are_byte_bounded() {
         CONTEXT_LIMIT,
         "artifact_search",
         &json!({"artifact_id": meta.artifact_id, "query": "LIMIT-INJECT", "limit": 100, "max_bytes": 256}),
-    );
+    ).await;
     assert_eq!(search_outcome, Some("success"));
     let search_json: Value = serde_json::from_str(&search).expect("search json");
     assert!(search_json["hits"].as_array().expect("hits").len() <= 20);
@@ -892,21 +918,23 @@ fn artifact_read_and_search_are_byte_bounded() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-#[test]
-fn ordinary_ref_without_artifact_is_unavailable() {
+#[tokio::test]
+async fn ordinary_ref_without_artifact_is_unavailable() {
     let store = Store::new();
-    let (text, outcome, _) = store.tool(
-        "unavailable",
-        CONTEXT_LIMIT,
-        "artifact_info",
-        &json!({"ref": "m99999"}),
-    );
+    let (text, outcome, _) = store
+        .tool(
+            "unavailable",
+            CONTEXT_LIMIT,
+            "artifact_info",
+            &json!({"ref": "m99999"}),
+        )
+        .await;
     assert_ne!(outcome, Some("success"));
     assert!(text.contains("unavailable") || text.contains("original"));
 }
 
-#[test]
-fn artifact_hash_corruption_is_refused() {
+#[tokio::test]
+async fn artifact_hash_corruption_is_refused() {
     let root = std::env::temp_dir().join(format!(
         "bili-replay-corrupt-{}-{}",
         std::time::SystemTime::now()
@@ -915,12 +943,14 @@ fn artifact_hash_corruption_is_refused() {
             .as_nanos(),
         std::process::id()
     ));
-    let store = Store::with_dir_and_policy(root.clone(), policy_b());
+    let store = Store::with_dir_and_policy(root.clone(), policy_b()).await;
     let messages = vec![
         Message::text("u1", billion_context::Role::User, "run"),
         Message::tool_result("m1", "Bash", "c1", huge("HASH-INJECT")),
     ];
-    let prepared = store.prepare("corrupt", CONTEXT_LIMIT, &messages, CONTEXT_LIMIT, None);
+    let prepared = store
+        .prepare("corrupt", CONTEXT_LIMIT, &messages, CONTEXT_LIMIT, None)
+        .await;
     assert_eq!(prepared.pruned_ids.len(), 1);
     let meta: ArtifactMetadata = store
         .artifact_store()
@@ -931,12 +961,14 @@ fn artifact_hash_corruption_is_refused() {
         .join("artifacts")
         .join(format!("{}.txt", meta.artifact_id));
     std::fs::write(&body, b"corrupted").expect("corrupt");
-    let (text, outcome, _) = store.tool(
-        "corrupt",
-        CONTEXT_LIMIT,
-        "artifact_read",
-        &json!({"artifact_id": meta.artifact_id, "offset": 0, "limit": 64}),
-    );
+    let (text, outcome, _) = store
+        .tool(
+            "corrupt",
+            CONTEXT_LIMIT,
+            "artifact_read",
+            &json!({"artifact_id": meta.artifact_id, "offset": 0, "limit": 64}),
+        )
+        .await;
     assert_ne!(outcome, Some("success"));
     assert!(text.contains("hash mismatch"));
     let _ = std::fs::remove_dir_all(root);

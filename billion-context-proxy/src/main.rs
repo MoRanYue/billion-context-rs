@@ -34,6 +34,7 @@ mod anthropic;
 mod artifact;
 mod build_id;
 mod d1b_runner;
+mod db;
 mod dsh_compaction;
 mod openai;
 mod pricing;
@@ -837,7 +838,7 @@ async fn forward_handler(
             {
                 eprintln!("[billion-context-proxy] {note}");
             }
-            let (prepared, trace) = maybe_prepare(&state, &target, &headers, payload);
+            let (prepared, trace) = maybe_prepare(&state, &target, &headers, payload).await;
             prepare_trace = trace;
             if target_has_model_wire(&target) {
                 if let Ok(body) = serde_json::from_slice::<Value>(&prepared) {
@@ -881,16 +882,23 @@ async fn forward_handler(
                 });
             let upstream = upstream_base(&target);
             let (source, basis) = usage_ledger::usage_source(state.usage_source, &upstream);
-            let prune = prepare_trace.as_ref().and_then(|trace| {
-                trace.prune.as_ref().map(|report| {
-                    let (refs, attribution) = state.sessions.resolve_prune_artifacts(
+            let prune = match prepare_trace
+                .as_ref()
+                .and_then(|trace| trace.prune.as_ref())
+            {
+                Some(report) => {
+                    let (refs, attribution) = state
+                        .sessions
+                        .resolve_prune_artifacts(report, request_started_at, now_ms())
+                        .await;
+                    Some(usage_ledger::PruneAttribution::new(
                         report,
-                        request_started_at,
-                        now_ms(),
-                    );
-                    usage_ledger::PruneAttribution::new(report, refs, attribution)
-                })
-            });
+                        refs,
+                        attribution,
+                    ))
+                }
+                None => None,
+            };
             let record = usage_ledger::RequestRecord::new(
                 usage_ledger::ledger_path(&requests_dir, key),
                 key,
@@ -1070,9 +1078,11 @@ async fn dsh_compaction_answer(
         "final user message = COMPACTION_INSTRUCTION"
     };
 
-    let checkpoint = dsh_compaction::authored_compaction_enabled(&config)
-        .then(|| state.sessions.authored_checkpoint(&key))
-        .flatten();
+    let checkpoint = if dsh_compaction::authored_compaction_enabled(&config) {
+        state.sessions.authored_checkpoint(&key).await
+    } else {
+        None
+    };
     let mut checkpoint = checkpoint;
 
     // Fold before refusing. An empty block set is only *unanswerable*, not
@@ -1085,11 +1095,12 @@ async fn dsh_compaction_answer(
         && dsh_compaction::authored_compaction_enabled(&config)
         && dsh_compaction::refuse_without_checkpoint(&config)
         && dsh_compaction::preflight_fold_enabled(&config)
-        && state.sessions.has_foldable_ranges(&key)
+        && state.sessions.has_foldable_ranges(&key).await
     {
         let limit = state
             .sessions
             .context_limit_of(&key)
+            .await
             .unwrap_or_else(|| context_limit(headers));
         if let Some(note) = run_planned_fold(state, &key, limit, "compaction-preflight").await {
             eprintln!(
@@ -1097,7 +1108,7 @@ async fn dsh_compaction_answer(
                  conv={key}) - {note}"
             );
         }
-        checkpoint = state.sessions.authored_checkpoint(&key);
+        checkpoint = state.sessions.authored_checkpoint(&key).await;
     }
 
     if let Some(checkpoint) = checkpoint
@@ -1163,7 +1174,7 @@ struct PrepareTrace {
 /// Rewrite an Anthropic Messages body through the kernel. Failure to parse or
 /// to recognize the wire leaves the request untouched (fail-open: a broken
 /// rewrite must never cost the user a turn).
-fn maybe_prepare(
+async fn maybe_prepare(
     state: &AppState,
     target: &str,
     headers: &HeaderMap,
@@ -1219,23 +1230,28 @@ fn maybe_prepare(
                 fixed_overhead.saturating_add(advertised_tools_estimate(artifacts_available));
         }
         let converted = openai::to_core(&body);
-        let prepared = state.sessions.prepare_with_budget(
-            &key,
-            context_limit,
-            &converted.messages,
-            raw_input,
-            fixed_overhead,
-            model.clone(),
-        );
+        let prepared = state
+            .sessions
+            .prepare_with_budget(
+                &key,
+                context_limit,
+                &converted.messages,
+                raw_input,
+                fixed_overhead,
+                model.clone(),
+            )
+            .await;
         // Phase 3.2: the routed model's policy also owns the compress knobs.
         if let Some(policy) = policy_for(model.as_deref()) {
             state
                 .sessions
-                .apply_model_policy(&key, context_limit, &policy);
+                .apply_model_policy(&key, context_limit, &policy)
+                .await;
         }
         state
             .sessions
-            .set_meta(&key, "openai", &upstream_base(target));
+            .set_meta(&key, "openai", &upstream_base(target))
+            .await;
         let rebuilt = openai::from_core(&prepared.messages, &converted.sidecar);
         body["messages"] = Value::Array(rebuilt);
         openai::inject_standing_instructions(&mut body);
@@ -1292,19 +1308,23 @@ fn maybe_prepare(
         }
     };
     let routed_model = model.clone();
-    let prepared = state.sessions.prepare_with_budget(
-        &key,
-        context_limit,
-        &converted.messages,
-        raw_input,
-        fixed_overhead,
-        model,
-    );
+    let prepared = state
+        .sessions
+        .prepare_with_budget(
+            &key,
+            context_limit,
+            &converted.messages,
+            raw_input,
+            fixed_overhead,
+            model,
+        )
+        .await;
     // Phase 3.2: apply the routed model's compress knobs to this conversation.
     if let Some(policy) = policy_for(routed_model.as_deref()) {
         state
             .sessions
-            .apply_model_policy(&key, context_limit, &policy);
+            .apply_model_policy(&key, context_limit, &policy)
+            .await;
     }
     // A pruned tool result must be rendered from its stable preview, not from
     // the original raw block kept for image/error round-trips.
@@ -1313,7 +1333,8 @@ fn maybe_prepare(
     }
     state
         .sessions
-        .set_meta(&key, "anthropic", &upstream_base(target));
+        .set_meta(&key, "anthropic", &upstream_base(target))
+        .await;
     let mut rebuilt = anthropic::from_core(&prepared.messages, &converted.sidecar);
     anthropic::attach_cache_breakpoint(&mut rebuilt);
     body["messages"] = Value::Array(rebuilt);
@@ -1692,6 +1713,7 @@ async fn plugin_tool_handler(
     let limit = state
         .sessions
         .context_limit_of(&key)
+        .await
         .unwrap_or_else(|| context_limit(&headers));
     let args = parsed.get("args").cloned().unwrap_or_else(|| json!({}));
     // Fail closed before any dispatch: an unimplemented name and a tool whose
@@ -1722,7 +1744,7 @@ async fn plugin_tool_handler(
     // the match arms do not, so a call the gate approved would land in the
     // `[unknown tool]` fallback and report `refused`.
     let args = external_summary_args(&state, &key, canonical, args).await;
-    let (text, outcome, blocks) = state.sessions.tool(&key, limit, canonical, &args);
+    let (text, outcome, blocks) = state.sessions.tool(&key, limit, canonical, &args).await;
     let mut reply = json!({
         "ok": true,
         "tool": tool,
@@ -1760,7 +1782,7 @@ async fn external_summary_args(
     let Some(chain) = external_summary_chain() else {
         return args;
     };
-    let inputs = state.sessions.range_inputs(key, &args);
+    let inputs = state.sessions.range_inputs(key, &args).await;
     if inputs.is_empty() {
         return args;
     }
@@ -1775,7 +1797,10 @@ async fn external_summary_args(
                 batch.calls,
                 batch.estimated_calls
             );
-            state.sessions.record_summary_usage(key, false, &batch);
+            state
+                .sessions
+                .record_summary_usage(key, false, &batch)
+                .await;
             session_store::apply_external_summaries(&args, &batch.summaries)
         }
         None => {
@@ -1868,6 +1893,7 @@ async fn maybe_auto_fallback(
     let limit = state
         .sessions
         .context_limit_of(&key)
+        .await
         .unwrap_or_else(|| context_limit_for(headers, model.as_deref()));
     run_planned_fold(state, &key, limit, "autoFallback").await
 }
@@ -1885,50 +1911,58 @@ async fn run_planned_fold(
     limit: u32,
     source: &str,
 ) -> Option<String> {
-    let plan = state.sessions.fallback_plan(key)?;
+    let plan = state.sessions.fallback_plan(key).await?;
     let reason = plan.reason;
     let range_count = plan.ranges.len();
     let Some(chain) = external_summary_chain() else {
-        state.sessions.abort_fallback(key, "no_chain");
+        state.sessions.abort_fallback(key, "no_chain").await;
         return Some(format!(
             "{source} skipped ({reason}): no summarizer chain is configured"
         ));
     };
-    let inputs = state.sessions.fallback_inputs(key, &plan);
+    let inputs = state.sessions.fallback_inputs(key, &plan).await;
     if inputs.is_empty() {
-        state.sessions.abort_fallback(key, "no_input");
+        state.sessions.abort_fallback(key, "no_input").await;
         return Some(format!(
             "{source} skipped ({reason}): no range text is available to summarize"
         ));
     }
-    if let Err(refusal) = state.sessions.reserve_summary_call(
-        key,
-        false,
-        chain.settings.max_calls_per_session,
-        chain.settings.max_speculation_calls,
-    ) {
-        state.sessions.abort_fallback(key, "budget");
+    if let Err(refusal) = state
+        .sessions
+        .reserve_summary_call(
+            key,
+            false,
+            chain.settings.max_calls_per_session,
+            chain.settings.max_speculation_calls,
+        )
+        .await
+    {
+        state.sessions.abort_fallback(key, "budget").await;
         return Some(format!(
             "{source} skipped ({reason}): {refusal}; the projection was left untouched"
         ));
     }
     let Some(batch) = summarizer::summarize(&chain, &inputs).await else {
-        state.sessions.abort_fallback(key, "chain_failed");
+        state.sessions.abort_fallback(key, "chain_failed").await;
         return Some(format!(
             "{source} failed ({reason}): the summarizer chain returned nothing"
         ));
     };
     if batch.summaries.is_empty() {
-        state.sessions.abort_fallback(key, "empty_summary");
+        state.sessions.abort_fallback(key, "empty_summary").await;
         return Some(format!(
             "{source} failed ({reason}): the summarizer chain returned no text"
         ));
     }
-    state.sessions.record_summary_usage(key, false, &batch);
+    state
+        .sessions
+        .record_summary_usage(key, false, &batch)
+        .await;
     let summaries = batch.summaries;
     let landing = state
         .sessions
         .apply_fallback(key, limit, plan, &summaries, now_ms())
+        .await
         .unwrap_or_else(|| "(no attempt was in flight)".to_string());
     Some(format!(
         "{source} {reason} over {range_count} range(s): {landing}"
@@ -1961,12 +1995,13 @@ async fn maybe_background_speculation(
     let limit = state
         .sessions
         .context_limit_of(&key)
+        .await
         .unwrap_or_else(|| context_limit_for(&headers, model.as_deref()));
-    let Some(plan) = state.sessions.speculation_plan(&key) else {
+    let Some(plan) = state.sessions.speculation_plan(&key).await else {
         return;
     };
     let Some(chain) = external_summary_chain() else {
-        state.sessions.abort_speculation(&key, "no_chain");
+        state.sessions.abort_speculation(&key, "no_chain").await;
         return;
     };
     let inputs: Vec<summarizer::RangeInput> = plan
@@ -1980,28 +2015,36 @@ async fn maybe_background_speculation(
         })
         .collect();
     if inputs.is_empty() {
-        state.sessions.abort_speculation(&key, "no_input");
+        state.sessions.abort_speculation(&key, "no_input").await;
         return;
     }
-    if let Err(refusal) = state.sessions.reserve_summary_call(
-        &key,
-        true,
-        chain.settings.max_calls_per_session,
-        chain.settings.max_speculation_calls,
-    ) {
-        state.sessions.abort_speculation(&key, "budget");
+    if let Err(refusal) = state
+        .sessions
+        .reserve_summary_call(
+            &key,
+            true,
+            chain.settings.max_calls_per_session,
+            chain.settings.max_speculation_calls,
+        )
+        .await
+    {
+        state.sessions.abort_speculation(&key, "budget").await;
         eprintln!("[billion-context-proxy] speculation skipped: {refusal}");
         return;
     }
     tokio::spawn(async move {
         let Some(batch) = summarizer::summarize(&chain, &inputs).await else {
-            state.sessions.abort_speculation(&key, "chain_failed");
+            state.sessions.abort_speculation(&key, "chain_failed").await;
             return;
         };
-        state.sessions.record_summary_usage(&key, true, &batch);
+        state
+            .sessions
+            .record_summary_usage(&key, true, &batch)
+            .await;
         let note = state
             .sessions
             .apply_speculation(&key, limit, plan, &batch.summaries, now_ms())
+            .await
             .unwrap_or_else(|| "(the candidate was already resolved)".to_string());
         eprintln!("[billion-context-proxy] {note}");
     });
@@ -2015,7 +2058,7 @@ async fn plugin_status_handler(
         .get("conversationId")
         .filter(|value| !value.trim().is_empty())
     {
-        match state.sessions.status_json(conversation) {
+        match state.sessions.status_json(conversation).await {
             Some(status) => return axum::Json(with_summary_budget_limits(status)).into_response(),
             None if query.get("fallback").map(String::as_str) != Some("latest") => {
                 return (
@@ -2028,7 +2071,7 @@ async fn plugin_status_handler(
         }
     }
     axum::Json(with_summary_budget_limits(
-        state.sessions.latest_status_json().unwrap_or_else(
+        state.sessions.latest_status_json().await.unwrap_or_else(
             || json!({"ok": true, "phase": "pre-first-request", "blocks": [], "viaFallback": true}),
         ),
     ))
@@ -2076,7 +2119,7 @@ async fn runtime_info_handler(State(state): State<Arc<AppState>>) -> Response {
 }
 
 async fn global_status_handler(State(state): State<Arc<AppState>>) -> Response {
-    let stats = state.sessions.stats_json();
+    let stats = state.sessions.stats_json().await;
     let sessions = stats
         .get("sessions")
         .and_then(Value::as_array)
@@ -2096,7 +2139,7 @@ async fn global_status_handler(State(state): State<Arc<AppState>>) -> Response {
         "inFlight": 0,
         "splitSessions": [],
         "conflicts": {"sessions": 0, "events": 0, "active": 0, "historical": 0, "latest": []},
-        "storage": state.sessions.storage_json(),
+        "storage": state.sessions.storage_json().await,
         "snapshotShadow": {"enabled": false, "watching": 0, "errors": 0},
         "attribution": {},
         "sessions": sessions,
@@ -2106,16 +2149,16 @@ async fn global_status_handler(State(state): State<Arc<AppState>>) -> Response {
 }
 
 async fn stats_handler(State(state): State<Arc<AppState>>) -> Response {
-    axum::Json(state.sessions.stats_json()).into_response()
+    axum::Json(state.sessions.stats_json().await).into_response()
 }
 
 async fn overview_handler(State(state): State<Arc<AppState>>) -> Response {
-    axum::Json(state.sessions.overview_json()).into_response()
+    axum::Json(state.sessions.overview_json().await).into_response()
 }
 
 async fn pricing_handler(State(state): State<Arc<AppState>>) -> Response {
     let path = config_path();
-    let mut value = state.sessions.pricing_json(&path.to_string_lossy());
+    let mut value = state.sessions.pricing_json(&path.to_string_lossy()).await;
     // The plugin's published snapshot, read-only. `price: null` above means "no
     // operator override", not "free"; this block says whether a real published
     // price is available and how old it is.
@@ -2664,8 +2707,8 @@ async fn main() {
         std::process::exit(d1b_runner::exit_code(&report));
     }
     if opts.cleanup_artifacts {
-        let store = session_store::Store::with_dir(sessions_dir().join("rust-sessions"));
-        match store.cleanup_artifacts_default() {
+        let store = session_store::Store::with_dir(sessions_dir().join("rust-sessions")).await;
+        match store.cleanup_artifacts_default().await {
             Ok(report) => {
                 println!(
                     "{}",
@@ -2737,7 +2780,7 @@ async fn main() {
         parent_pid,
         watchers: Mutex::new(initial_watchers),
         shutdown_tx: shutdown_tx.clone(),
-        sessions: session_store::Store::with_dir(sessions_dir.join("rust-sessions")),
+        sessions: session_store::Store::with_dir(sessions_dir.join("rust-sessions")).await,
         upstream: Mutex::new(env_str("BILI_UPSTREAM")),
         upstream_failures: Mutex::new(HashMap::new()),
         usage_source: opts.usage_source,

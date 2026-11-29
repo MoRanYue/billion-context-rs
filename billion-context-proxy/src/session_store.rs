@@ -9,8 +9,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use tokio::sync::{Mutex, RwLock};
 
 use billion_context::{
     Block, BlockId, Boundary, CompressRequest, Config, Content, FnEstimator, Message,
@@ -537,7 +539,8 @@ pub struct Entry {
 #[derive(Clone)]
 pub struct Store {
     inner: Arc<Mutex<HashMap<String, Entry>>>,
-    index: Arc<Mutex<HashMap<String, SnapshotMeta>>>,
+    index: Arc<RwLock<HashMap<String, SnapshotMeta>>>,
+    db: Option<Arc<crate::db::Db>>,
     dir: Option<Arc<PathBuf>>,
     artifacts: Option<ArtifactStore>,
     prune_policy: PrunePolicy,
@@ -669,29 +672,43 @@ impl Store {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
-            index: Arc::new(Mutex::new(HashMap::new())),
+            index: Arc::new(RwLock::new(HashMap::new())),
+            db: None,
             dir: None,
             artifacts: None,
             prune_policy: PrunePolicy::default(),
         }
     }
 
-    /// A store that indexes snapshots under `dir` at startup but materializes
-    /// a session only when it is actually used.
-    pub fn with_dir(dir: PathBuf) -> Self {
-        Self::with_dir_and_policy(dir, PrunePolicy::from_env())
+    /// A store backed by `<dir>/sessions.db`, with the artifact store rooted at
+    /// the same directory. Legacy JSON snapshots in `dir` are imported once, on
+    /// the first open of an empty database.
+    pub async fn with_dir(dir: PathBuf) -> Self {
+        Self::with_dir_and_policy(dir, PrunePolicy::from_env()).await
     }
 
-    pub fn with_dir_and_policy(dir: PathBuf, prune_policy: PrunePolicy) -> Self {
+    pub async fn with_dir_and_policy(dir: PathBuf, prune_policy: PrunePolicy) -> Self {
         let artifacts = Some(ArtifactStore::new(dir.as_path()));
+        let db_path = dir.join("sessions.db");
+        let db = match crate::db::Db::open(&db_path).await {
+            Ok(db) => Some(Arc::new(db)),
+            Err(error) => {
+                eprintln!(
+                    "[billion-context-proxy] cannot open {}: {error}; falling back to JSON snapshots",
+                    db_path.display()
+                );
+                None
+            }
+        };
         let store = Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
-            index: Arc::new(Mutex::new(HashMap::new())),
+            index: Arc::new(RwLock::new(HashMap::new())),
+            db,
             dir: Some(Arc::new(dir)),
             artifacts,
             prune_policy,
         };
-        store.load_index();
+        store.load_index().await;
         store
     }
 
@@ -835,11 +852,44 @@ impl Store {
         }
     }
 
-    fn persist(&self, key: &str, entry: &Entry) {
-        let Some(dir) = self.dir.as_ref() else { return };
-        if fs::create_dir_all(dir.as_ref()).is_err() {
-            return;
+    /// Build the SQL row for one snapshot. Every aggregated counter comes from
+    /// the metadata document, so `/__bili/stats` never needs the kernel state.
+    fn sql_row_from_meta(meta: &SnapshotMeta, snapshot: Vec<u8>) -> crate::db::SessionRow {
+        crate::db::SessionRow {
+            key: meta.key.clone(),
+            updated_at: meta.last_seen as i64,
+            context_limit: meta.context_limit as i64,
+            tokens: meta.tokens as i64,
+            requests: meta.requests as i64,
+            model: meta.model.clone(),
+            input_tokens: meta.input_tokens as i64,
+            cached_tokens: meta.cached_tokens as i64,
+            output_tokens: meta.output_tokens as i64,
+            cache_samples: meta.cache_samples as i64,
+            context_tokens_total: meta.context_tokens_total as i64,
+            context_tokens_total_complete: meta.context_tokens_total_complete,
+            context_usage: meta.context_usage.map(i64::from),
+            protocol: meta.protocol.clone(),
+            upstream: meta.upstream.clone(),
+            blocks: meta.blocks as i64,
+            active_blocks: meta.active_blocks as i64,
+            tokens_compressed: meta.tokens_compressed as i64,
+            gross_saved: meta.gross_saved,
+            net_saved: meta.net_saved,
+            summary_cost: meta.summary_cost,
+            folded_tokens: meta.folded_tokens as i64,
+            fold_count: meta.fold_count as i64,
+            has_fold_data: meta.has_fold_data,
+            meta_json: serde_json::to_string(meta).unwrap_or_default(),
+            snapshot,
         }
+    }
+
+    /// Write one conversation. With a database the snapshot and its counters
+    /// land in a single upsert, so a crash cannot separate them. When opening
+    /// the database failed the old JSON files remain the fallback, keeping a
+    /// broken database from silently losing sessions.
+    async fn persist(&self, key: &str, entry: &Entry) {
         let snapshot = Persisted {
             version: SNAPSHOT_VERSION,
             key: key.to_string(),
@@ -886,24 +936,83 @@ impl Store {
         let Ok(bytes) = serde_json::to_vec(&snapshot) else {
             return;
         };
+        let meta = Self::meta_from_entry(key, entry);
+        if let Some(db) = self.db.as_ref() {
+            let row = Self::sql_row_from_meta(&meta, bytes);
+            match db.upsert(&row).await {
+                Ok(()) => {
+                    self.index.write().await.insert(key.to_string(), meta);
+                }
+                Err(error) => {
+                    eprintln!("[billion-context-proxy] cannot persist session to SQLite: {error}");
+                }
+            }
+            return;
+        }
+        let Some(dir) = self.dir.as_ref() else { return };
+        if fs::create_dir_all(dir.as_ref()).is_err() {
+            return;
+        }
         let path = dir.join(Self::snapshot_name(key));
         let temp = path.with_extension("json.tmp");
         let written = fs::write(&temp, bytes).is_ok() && fs::rename(&temp, &path).is_ok();
         if written {
-            let meta = Self::meta_from_entry(key, entry);
             self.write_meta(&meta);
-            if let Ok(mut index) = self.index.lock() {
-                index.insert(key.to_string(), meta);
-            }
+            self.index.write().await.insert(key.to_string(), meta);
         }
     }
 
-    fn load_index(&self) {
-        let Some(dir) = self.dir.as_ref() else { return };
-        let Ok(entries) = fs::read_dir(dir.as_ref()) else {
-            return;
-        };
+    /// Rebuild the startup index. A populated database is authoritative; an
+    /// empty one with JSON snapshots present is the upgrade path.
+    async fn load_index(&self) {
         let mut index: HashMap<String, SnapshotMeta> = HashMap::new();
+        let mut imported = false;
+        if let Some(db) = self.db.as_ref() {
+            match db.meta_json_all().await {
+                Ok(documents) => {
+                    for document in documents {
+                        let Ok(meta) = serde_json::from_str::<SnapshotMeta>(&document) else {
+                            continue;
+                        };
+                        if meta.version <= META_VERSION {
+                            index.insert(meta.key.clone(), meta);
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!(
+                        "[billion-context-proxy] cannot read the session index from SQLite: {error}"
+                    );
+                }
+            }
+            if index.is_empty() {
+                imported = true;
+                index = self.import_legacy_snapshots().await;
+            }
+        } else {
+            imported = true;
+            index = self.import_legacy_snapshots().await;
+        }
+        if imported && !index.is_empty() {
+            eprintln!(
+                "[billion-context-proxy] imported {} legacy session snapshot(s)",
+                index.len()
+            );
+        }
+        *self.index.write().await = index;
+    }
+
+    /// One-time import of the pre-SQLite layout. Rows are upserted when a
+    /// database is open; the source files are left untouched so a downgrade
+    /// still finds them.
+    async fn import_legacy_snapshots(&self) -> HashMap<String, SnapshotMeta> {
+        let mut index: HashMap<String, SnapshotMeta> = HashMap::new();
+        let Some(dir) = self.dir.as_ref() else {
+            return index;
+        };
+        let Ok(entries) = fs::read_dir(dir.as_ref()) else {
+            return index;
+        };
         let mut snapshots: Vec<PathBuf> = Vec::new();
         for file in entries.flatten() {
             let path = file.path();
@@ -924,8 +1033,6 @@ impl Store {
                 snapshots.push(path);
             }
         }
-        // One-time migration for snapshots written before the sidecar index
-        // existed. The heavy state is dropped immediately; only the meta stays.
         for path in snapshots {
             let Ok(text) = fs::read_to_string(&path) else {
                 continue;
@@ -940,13 +1047,19 @@ impl Store {
             if index.contains_key(&key) {
                 continue;
             }
-            let meta = Self::meta_from_entry(&key, &Self::entry_from_snapshot(snapshot));
-            self.write_meta(&meta);
+            let entry = Self::entry_from_snapshot(snapshot);
+            let meta = Self::meta_from_entry(&key, &entry);
+            if let Some(db) = self.db.as_ref() {
+                let row = Self::sql_row_from_meta(&meta, text.into_bytes());
+                if let Err(error) = db.upsert(&row).await {
+                    eprintln!(
+                        "[billion-context-proxy] cannot import legacy snapshot {key}: {error}"
+                    );
+                }
+            }
             index.insert(key, meta);
         }
-        if let Ok(mut guard) = self.index.lock() {
-            *guard = index;
-        }
+        index
     }
 
     fn artifact_ids_in_text(text: &str) -> Vec<String> {
@@ -978,9 +1091,10 @@ impl Store {
     /// ids in the in-memory and on-disk sessions, plus every `[artifact a_…]`
     /// stub in those messages. If any snapshot cannot be read or parsed,
     /// `complete=false` and cleanup must refuse to delete anything.
-    pub fn artifact_protection(&self) -> ArtifactProtection {
+    pub async fn artifact_protection(&self) -> ArtifactProtection {
         let mut protection = ArtifactProtection::complete();
-        if let Ok(inner) = self.inner.lock() {
+        {
+            let inner = self.inner.lock().await;
             for entry in inner.values() {
                 Self::protect_messages(&entry.last_messages, &mut protection);
                 // A folded span's archive is addressed by block id, so it is
@@ -1000,6 +1114,51 @@ impl Store {
         let Some(dir) = self.dir.as_ref() else {
             return protection;
         };
+        if let Some(db) = self.db.as_ref() {
+            let keys: Vec<String> = self.index.read().await.keys().cloned().collect();
+            for key in keys {
+                match db.snapshot(&key).await {
+                    Ok(Some(bytes)) => match serde_json::from_slice::<Persisted>(&bytes) {
+                        Ok(snapshot) if snapshot.version <= SNAPSHOT_VERSION => {
+                            Self::protect_snapshot(&snapshot, &mut protection);
+                        }
+                        // A future schema may carry references this build
+                        // cannot recognize. Refusing cleanup is safer.
+                        Ok(_) => protection.complete = false,
+                        Err(_) => protection.complete = false,
+                    },
+                    // An indexed session without a body is covered by the
+                    // in-memory pass above; nothing on disk to protect.
+                    Ok(None) => {}
+                    Err(_) => protection.complete = false,
+                }
+            }
+            // Legacy JSON snapshots may still sit next to the database (the
+            // import runs once, but a corrupt file is never imported and keeps
+            // its references). An unreadable one must still block cleanup.
+            if let Ok(entries) = fs::read_dir(dir.as_ref()) {
+                for file in entries.flatten() {
+                    let path = file.path();
+                    if path.extension().and_then(|e| e.to_str()) != Some("json")
+                        || Self::is_meta_path(&path)
+                    {
+                        continue;
+                    }
+                    match fs::read(&path) {
+                        Ok(bytes) => match serde_json::from_slice::<Persisted>(&bytes) {
+                            Ok(snapshot) if snapshot.version <= SNAPSHOT_VERSION => {
+                                Self::protect_snapshot(&snapshot, &mut protection);
+                            }
+                            // A future schema or a broken body may carry
+                            // references this build cannot see. Refuse cleanup.
+                            _ => protection.complete = false,
+                        },
+                        Err(_) => protection.complete = false,
+                    }
+                }
+            }
+            return protection;
+        }
         let entries = match fs::read_dir(dir.as_ref()) {
             Ok(entries) => entries,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return protection,
@@ -1032,22 +1191,26 @@ impl Store {
                     continue;
                 }
             };
-            Self::protect_messages(&snapshot.messages, &mut protection);
-            for archive in &snapshot.fold_archives {
-                protection.protect_artifact(archive.artifact_id.clone());
-            }
-            for reset in &snapshot.window_resets {
-                for artifact in &reset.artifacts {
-                    protection.protect_artifact(artifact.clone());
-                }
-            }
+            Self::protect_snapshot(&snapshot, &mut protection);
         }
         protection
     }
 
+    fn protect_snapshot(snapshot: &Persisted, protection: &mut ArtifactProtection) {
+        Self::protect_messages(&snapshot.messages, protection);
+        for archive in &snapshot.fold_archives {
+            protection.protect_artifact(archive.artifact_id.clone());
+        }
+        for reset in &snapshot.window_resets {
+            for artifact in &reset.artifacts {
+                protection.protect_artifact(artifact.clone());
+            }
+        }
+    }
+
     /// Explicit maintenance entry point. It derives protection from every
     /// persisted session and never deletes on file age alone.
-    pub fn cleanup_artifacts(
+    pub async fn cleanup_artifacts(
         &self,
         now: u64,
         retention_ms: u64,
@@ -1055,69 +1218,82 @@ impl Store {
         let Some(artifacts) = self.artifacts.as_ref() else {
             return Err("artifact store is disabled".into());
         };
-        let protection = self.artifact_protection();
+        let protection = self.artifact_protection().await;
         artifacts.cleanup(now, retention_ms, &protection)
     }
 
-    pub fn cleanup_artifacts_default(&self) -> Result<ArtifactCleanupReport, String> {
-        self.cleanup_artifacts(now_ms(), DEFAULT_RETENTION_MS)
+    pub async fn cleanup_artifacts_default(&self) -> Result<ArtifactCleanupReport, String> {
+        self.cleanup_artifacts(now_ms(), DEFAULT_RETENTION_MS).await
     }
 
-    fn load_entry(&self, key: &str) -> Option<Entry> {
-        let path = self.dir.as_ref()?.join(Self::snapshot_name(key));
-        let text = fs::read_to_string(path).ok()?;
-        let snapshot = serde_json::from_str::<Persisted>(&text).ok()?;
+    /// Materialize an indexed conversation on first use. The heavy kernel
+    /// state is loaded only when a request or a panel query touches the key.
+    async fn ensure_loaded(&self, key: &str) {
+        let mut guard = self.inner.lock().await;
+        if guard.contains_key(key) {
+            return;
+        }
+        if !self.index.read().await.contains_key(key) {
+            return;
+        }
+        if let Some(entry) = self.load_entry(key).await {
+            guard.insert(key.to_string(), entry);
+        }
+    }
+
+    async fn load_entry(&self, key: &str) -> Option<Entry> {
+        let bytes = match self.db.as_ref() {
+            Some(db) => db.snapshot(key).await.ok().flatten()?,
+            None => fs::read(self.dir.as_ref()?.join(Self::snapshot_name(key))).ok()?,
+        };
+        let snapshot = serde_json::from_slice::<Persisted>(&bytes).ok()?;
         if snapshot.version > SNAPSHOT_VERSION {
             return None;
         }
         Some(Self::entry_from_snapshot(snapshot))
     }
 
-    fn ensure_loaded(&self, key: &str) {
-        if self
-            .inner
-            .lock()
-            .expect("session store poisoned")
-            .contains_key(key)
-        {
-            return;
-        }
-        let indexed = self
-            .index
-            .lock()
-            .expect("session store poisoned")
-            .contains_key(key);
-        if !indexed {
-            return;
-        }
-        let Some(entry) = self.load_entry(key) else {
-            return;
-        };
-        let mut guard = self.inner.lock().expect("session store poisoned");
-        guard.entry(key.to_string()).or_insert(entry);
-    }
-
     /// Storage shape for `/__bili/status`: what is actually persisted.
-    pub fn storage_json(&self) -> Value {
-        let (dir, sessions, bytes) = match self.dir.as_ref() {
-            Some(dir) => {
-                let mut bytes = 0u64;
-                let mut sessions = 0u64;
-                if let Ok(entries) = fs::read_dir(dir.as_ref()) {
-                    for file in entries.flatten() {
-                        let path = file.path();
-                        if path.extension().and_then(|e| e.to_str()) != Some("json")
-                            || Self::is_meta_path(&path)
-                        {
-                            continue;
+    pub async fn storage_json(&self) -> Value {
+        let loaded = self.inner.lock().await.len();
+        let indexed = self.index.read().await.len();
+        let (dir, sessions, bytes, engine) = if let Some(db) = self.db.as_ref() {
+            let totals = db.totals().await.unwrap_or_default();
+            (
+                self.dir
+                    .as_ref()
+                    .map(|dir| dir.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                totals.sessions as u64,
+                totals.snapshot_bytes.max(0) as u64,
+                "sqlite",
+            )
+        } else {
+            match self.dir.as_ref() {
+                Some(dir) => {
+                    let mut bytes = 0u64;
+                    let mut sessions = 0u64;
+                    if let Ok(entries) = fs::read_dir(dir.as_ref()) {
+                        for file in entries.flatten() {
+                            let path = file.path();
+                            if path.extension().and_then(|e| e.to_str()) != Some("json")
+                                || Self::is_meta_path(&path)
+                            {
+                                continue;
+                            }
+                            sessions += 1;
+                            bytes += fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                         }
-                        sessions += 1;
-                        bytes += fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                     }
+                    (
+                        dir.to_string_lossy().to_string(),
+                        sessions,
+                        bytes,
+                        "json-snapshot",
+                    )
                 }
-                (dir.to_string_lossy().to_string(), sessions, bytes)
+                None => (String::new(), 0, 0, "memory"),
             }
-            None => (String::new(), 0, 0),
         };
         json!({
             "requested": "full",
@@ -1126,9 +1302,9 @@ impl Store {
             "dir": dir,
             "sessions": sessions,
             "bytes": bytes,
-            "loadedSessions": self.inner.lock().expect("session store poisoned").len(),
-            "indexedSessions": self.index.lock().expect("session store poisoned").len(),
-            "engine": {"name": "json-snapshot", "source": "rust"},
+            "loadedSessions": loaded,
+            "indexedSessions": indexed,
+            "engine": {"name": engine, "source": "rust"},
         })
     }
 
@@ -1153,9 +1329,18 @@ impl Store {
         })
     }
 
-    fn with_entry<T>(&self, key: &str, context_limit: u32, f: impl FnOnce(&mut Entry) -> T) -> T {
-        self.ensure_loaded(key);
-        let mut guard = self.inner.lock().expect("session store poisoned");
+    async fn with_entry<T>(
+        &self,
+        key: &str,
+        context_limit: u32,
+        f: impl FnOnce(&mut Entry) -> T,
+    ) -> T {
+        let mut guard = self.inner.lock().await;
+        if !guard.contains_key(key)
+            && let Some(entry) = self.load_entry(key).await
+        {
+            guard.insert(key.to_string(), entry);
+        }
         let entry = guard.entry(key.to_string()).or_insert_with(|| Entry {
             session: Session::new(Config::new(context_limit))
                 .with_estimator(Self::estimator_for())
@@ -1243,7 +1428,7 @@ impl Store {
             // Policy knobs are model-scoped, not window-scoped; keep them.
         }
         let result = f(entry);
-        self.persist(key, entry);
+        self.persist(key, entry).await;
         result
     }
 
@@ -1254,7 +1439,7 @@ impl Store {
         dead_code,
         reason = "convenience entry point retained for direct prepare callers"
     )]
-    pub fn prepare(
+    pub async fn prepare(
         &self,
         key: &str,
         context_limit: u32,
@@ -1263,12 +1448,13 @@ impl Store {
         model: Option<String>,
     ) -> Prepared {
         self.prepare_with_budget(key, context_limit, messages, token_count, 0, model)
+            .await
     }
 
     /// Project one request through the kernel with separated raw input and
     /// fixed request overhead. Hysteresis uses the effective projection
     /// estimate, not the raw request number.
-    pub fn prepare_with_budget(
+    pub async fn prepare_with_budget(
         &self,
         key: &str,
         context_limit: u32,
@@ -1286,13 +1472,14 @@ impl Store {
             model,
             false,
         )
+        .await
     }
 
     /// Test-only manual one-shot prune for the A group: artifact/stub
     /// mechanics without automatic hysteresis. Subsequent calls must use
     /// `prepare` so A cannot silently become B.
     #[cfg(test)]
-    pub fn prepare_manual_prune(
+    pub async fn prepare_manual_prune(
         &self,
         key: &str,
         context_limit: u32,
@@ -1310,13 +1497,14 @@ impl Store {
             model,
             true,
         )
+        .await
     }
 
     #[allow(
         clippy::too_many_arguments,
         reason = "the projection inputs are independent wire values"
     )]
-    fn prepare_inner(
+    async fn prepare_inner(
         &self,
         key: &str,
         context_limit: u32,
@@ -1327,7 +1515,7 @@ impl Store {
         force_prune: bool,
     ) -> Prepared {
         let now = now_ms();
-        self.ensure_loaded(key);
+        self.ensure_loaded(key).await;
         let (
             protect_ids,
             preserve_recent_messages,
@@ -1338,7 +1526,7 @@ impl Store {
             _last_projection_estimate,
             _last_raw_input_estimate,
         ) = {
-            let guard = self.inner.lock().expect("session store poisoned");
+            let guard = self.inner.lock().await;
             match guard.get(key) {
                 Some(entry) => {
                     let mut protect = HashSet::new();
@@ -1556,18 +1744,19 @@ impl Store {
                 stub_reapply_items: reapplied,
             }
         })
+        .await
     }
 
     /// Forget the pending nudge once the model acted on it (or the fold landed),
     /// so the next projection re-injects only when the kernel wants it again.
     #[allow(dead_code, reason = "lifecycle helper retained for host integrations")]
-    pub fn clear_nudge(&self, key: &str) {
-        let mut guard = self.inner.lock().expect("session store poisoned");
+    pub async fn clear_nudge(&self, key: &str) {
+        let mut guard = self.inner.lock().await;
         if let Some(entry) = guard.get_mut(key) {
             entry.last_nudge = None;
             entry.nudge_pending = false;
             entry.nudge_ignored_counted = false;
-            self.persist(key, entry);
+            self.persist(key, entry).await;
         }
     }
 
@@ -1577,9 +1766,9 @@ impl Store {
     /// The compaction path asks this before it pays for a plan: with nothing
     /// foldable the fold-before-refuse attempt would abort on `no_chain` or an
     /// empty input list and only add a summarizer round trip to the refusal.
-    pub fn has_foldable_ranges(&self, key: &str) -> bool {
-        self.ensure_loaded(key);
-        let guard = self.inner.lock().expect("session store poisoned");
+    pub async fn has_foldable_ranges(&self, key: &str) -> bool {
+        self.ensure_loaded(key).await;
+        let guard = self.inner.lock().await;
         guard.get(key).is_some_and(|entry| {
             !entry.ranges.is_empty() && !entry.fallback_in_flight && !entry.speculation_in_flight
         })
@@ -1591,9 +1780,9 @@ impl Store {
     /// benefits from the fold. Marks the attempt in flight and persists the
     /// growth-window gate; the caller must finish with `apply_fallback` or
     /// `abort_fallback`, otherwise the range stays blocked until restart.
-    pub fn fallback_plan(&self, key: &str) -> Option<FallbackPlan> {
-        self.ensure_loaded(key);
-        let mut guard = self.inner.lock().expect("session store poisoned");
+    pub async fn fallback_plan(&self, key: &str) -> Option<FallbackPlan> {
+        self.ensure_loaded(key).await;
+        let mut guard = self.inner.lock().await;
         let entry = guard.get_mut(key)?;
         if entry.fallback_in_flight
             || entry.speculation_in_flight
@@ -1643,20 +1832,18 @@ impl Store {
         entry.fallback_last_requests = Some(entry.requests);
         entry.metrics.fallback_attempts += 1;
         entry.metrics.fallback_last_reason = reason.to_string();
-        self.persist(key, entry);
+        self.persist(key, entry).await;
         Some(FallbackPlan { reason, ranges })
     }
 
     /// Slice text for the planned ranges, shaped for the summarizer chain.
-    pub fn fallback_inputs(
+    pub async fn fallback_inputs(
         &self,
         key: &str,
         plan: &FallbackPlan,
     ) -> Vec<crate::summarizer::RangeInput> {
-        self.ensure_loaded(key);
-        let Ok(guard) = self.inner.lock() else {
-            return Vec::new();
-        };
+        self.ensure_loaded(key).await;
+        let guard = self.inner.lock().await;
         let Some(entry) = guard.get(key) else {
             return Vec::new();
         };
@@ -1677,7 +1864,7 @@ impl Store {
 
     /// Land the fallback fold. Returns `None` when no attempt is in flight, so a
     /// racing request cannot fold the same range twice.
-    pub fn apply_fallback(
+    pub async fn apply_fallback(
         &self,
         key: &str,
         context_limit: u32,
@@ -1776,13 +1963,13 @@ impl Store {
                 applied.errors.len()
             ));
             Some(text)
-        })
+        }).await
     }
 
     /// The chain produced nothing (unconfigured, timeout, 5xx): release the
     /// in-flight marker, count the failure, leave the projection untouched.
-    pub fn abort_fallback(&self, key: &str, reason: &str) {
-        let mut guard = self.inner.lock().expect("session store poisoned");
+    pub async fn abort_fallback(&self, key: &str, reason: &str) {
+        let mut guard = self.inner.lock().await;
         let Some(entry) = guard.get_mut(key) else {
             return;
         };
@@ -1792,7 +1979,7 @@ impl Store {
         entry.fallback_in_flight = false;
         entry.metrics.fallback_failures += 1;
         entry.metrics.fallback_last_reason = format!("{reason}:failed");
-        self.persist(key, entry);
+        self.persist(key, entry).await;
     }
 
     // ---- Phase 3.1: speculative folds of already-consumed blocks ----------
@@ -1802,9 +1989,9 @@ impl Store {
     /// candidate is a snapshot (block ids + per-block signatures + the T1
     /// summaries to distill); it is marked in flight so a second request cannot
     /// open a competing plan while the summarizer runs.
-    pub fn speculation_plan(&self, key: &str) -> Option<SpeculationPlan> {
-        self.ensure_loaded(key);
-        let mut guard = self.inner.lock().expect("session store poisoned");
+    pub async fn speculation_plan(&self, key: &str) -> Option<SpeculationPlan> {
+        self.ensure_loaded(key).await;
+        let mut guard = self.inner.lock().await;
         let entry = guard.get_mut(key)?;
         if entry.speculation_in_flight || entry.fold_in_flight || entry.requests == 0 {
             return None;
@@ -1841,15 +2028,15 @@ impl Store {
         entry.speculation = Some(plan.clone());
         entry.speculation_last_requests = Some(entry.requests);
         entry.metrics.speculation_started += 1;
-        self.persist(key, entry);
+        self.persist(key, entry).await;
         Some(plan)
     }
 
     /// The candidate was abandoned before the summarizer answered (no chain,
     /// timeout, empty output). Release the marker so the next band window can
     /// try again; the abandoned attempt counts as discarded, not adopted.
-    pub fn abort_speculation(&self, key: &str, _reason: &str) {
-        let mut guard = self.inner.lock().expect("session store poisoned");
+    pub async fn abort_speculation(&self, key: &str, _reason: &str) {
+        let mut guard = self.inner.lock().await;
         let Some(entry) = guard.get_mut(key) else {
             return;
         };
@@ -1859,7 +2046,7 @@ impl Store {
         entry.speculation_in_flight = false;
         entry.speculation = None;
         entry.metrics.speculation_discarded += 1;
-        self.persist(key, entry);
+        self.persist(key, entry).await;
     }
 
     /// Task 2: reserve one automatic summary dispatch before the chain is
@@ -1868,15 +2055,15 @@ impl Store {
     /// refusal can never turn into a fold. Manual tool-requested compresses skip
     /// this reservation on purpose: an exhausted automation budget must not
     /// break the normal conversation.
-    pub fn reserve_summary_call(
+    pub async fn reserve_summary_call(
         &self,
         key: &str,
         speculative: bool,
         max_calls: u64,
         max_speculation_calls: u64,
     ) -> Result<(), String> {
-        self.ensure_loaded(key);
-        let mut guard = self.inner.lock().expect("session store poisoned");
+        self.ensure_loaded(key).await;
+        let mut guard = self.inner.lock().await;
         let Some(entry) = guard.get_mut(key) else {
             return Err("unknown conversation".to_string());
         };
@@ -1907,14 +2094,14 @@ impl Store {
         if let Some(reason) = refusal {
             entry.summary_budget.refused += 1;
             entry.summary_budget.last_refusal = Some(reason.clone());
-            self.persist(key, entry);
+            self.persist(key, entry).await;
             return Err(reason);
         }
         entry.summary_budget.calls += 1;
         if speculative {
             entry.summary_budget.speculation_calls += 1;
         }
-        self.persist(key, entry);
+        self.persist(key, entry).await;
         Ok(())
     }
 
@@ -1922,13 +2109,13 @@ impl Store {
     /// reservation already counted the first dispatch; a batch that fell back to
     /// a second target spent extra dispatches and is charged here. Provider
     /// `usage` values win; missing ones are counted as estimates.
-    pub fn record_summary_usage(
+    pub async fn record_summary_usage(
         &self,
         key: &str,
         speculative: bool,
         batch: &crate::summarizer::SummaryBatch,
     ) {
-        let mut guard = self.inner.lock().expect("session store poisoned");
+        let mut guard = self.inner.lock().await;
         let Some(entry) = guard.get_mut(key) else {
             return;
         };
@@ -1940,14 +2127,14 @@ impl Store {
         entry.summary_budget.input_tokens += batch.input_tokens;
         entry.summary_budget.output_tokens += batch.output_tokens;
         entry.summary_budget.estimated_calls += batch.estimated_calls;
-        self.persist(key, entry);
+        self.persist(key, entry).await;
     }
 
     /// Adopt the candidate: re-derive the block signatures under the lock and
     /// only fold when every planned block is still there, unchanged, under the
     /// same model. Anything else is a discard — a shifted block means the
     /// summaries describe text that has already moved on.
-    pub fn apply_speculation(
+    pub async fn apply_speculation(
         &self,
         key: &str,
         context_limit: u32,
@@ -2060,14 +2247,14 @@ impl Store {
                 applied.blocks.len()
             ));
             Some(text)
-        })
+        }).await
     }
 
     /// Phase 3.2: apply the routed model's policy to this conversation's entry.
     /// Only `Some` fields are written, so an entry keeps defaults for anything
     /// the policy does not name; the window itself is enforced by `with_entry`
     /// (a changed limit rebuilds the kernel session).
-    pub fn apply_model_policy(&self, key: &str, context_limit: u32, policy: &ModelPolicy) {
+    pub async fn apply_model_policy(&self, key: &str, context_limit: u32, policy: &ModelPolicy) {
         if policy.context_window.is_none()
             && policy.min_compress_range.is_none()
             && policy.max_summary_length.is_none()
@@ -2081,10 +2268,11 @@ impl Store {
             if let Some(max) = policy.max_summary_length {
                 entry.max_summary_length = Some(max);
             }
-        });
+        })
+        .await;
     }
 
-    pub fn tool(
+    pub async fn tool(
         &self,
         key: &str,
         context_limit: u32,
@@ -2611,13 +2799,13 @@ impl Store {
                 }
             }
             other => (format!("[unknown tool: {other}]"), Some("refused"), None),
-        })
+        }).await
     }
 
     /// Record which wire and upstream this conversation is being served on,
     /// for the dashboard's session list.
-    pub fn set_meta(&self, key: &str, protocol: &str, upstream: &str) {
-        let mut guard = self.inner.lock().expect("session store poisoned");
+    pub async fn set_meta(&self, key: &str, protocol: &str, upstream: &str) {
+        let mut guard = self.inner.lock().await;
         if let Some(entry) = guard.get_mut(key) {
             if !protocol.is_empty() {
                 entry.protocol = protocol.to_string();
@@ -2630,8 +2818,8 @@ impl Store {
 
     /// Add one upstream response's billing numbers to the conversation totals.
     /// Only called at end of stream, so one response adds exactly once.
-    pub fn record_usage(&self, key: &str, request_model: Option<&str>, usage: Usage) {
-        let mut guard = self.inner.lock().expect("session store poisoned");
+    pub async fn record_usage(&self, key: &str, request_model: Option<&str>, usage: Usage) {
+        let mut guard = self.inner.lock().await;
         let Some(entry) = guard.get_mut(key) else {
             return;
         };
@@ -2651,7 +2839,7 @@ impl Store {
             entry.model = request_model.map(str::to_string);
         }
         entry.last_seen = now_ms();
-        self.persist(key, entry);
+        self.persist(key, entry).await;
     }
 
     /// Directory for the per-request usage ledger.  `None` for an in-memory
@@ -2678,7 +2866,7 @@ impl Store {
     /// receipt would require the artifact ids returned by `put_with_session`
     /// inside `prune_tool_results` (an additive `PruneReport.artifact_ids`
     /// field); that touches prune core and is deliberately not done here.
-    pub fn resolve_prune_artifacts(
+    pub async fn resolve_prune_artifacts(
         &self,
         report: &PruneReport,
         from: u64,
@@ -2820,9 +3008,28 @@ impl Store {
         })
     }
 
-    fn session_rows(&self) -> Vec<Value> {
-        let index = self.index.lock().expect("session store poisoned").clone();
-        let guard = self.inner.lock().expect("session store poisoned");
+    /// Panel rows straight from SQLite. The metadata document written with
+    /// every snapshot already carries every counter the panel shows, so one
+    /// query replaces the index walk.
+    async fn session_rows_from_db(&self) -> Option<Vec<Value>> {
+        let db = self.db.as_ref()?;
+        let documents = db.meta_json_all().await.ok()?;
+        let mut rows: Vec<Value> = documents
+            .iter()
+            .filter_map(|document| serde_json::from_str::<SnapshotMeta>(document).ok())
+            .filter(|meta| meta.version <= META_VERSION)
+            .map(|meta| Self::row_from_meta(&meta))
+            .collect();
+        rows.sort_by_key(|session| std::cmp::Reverse(session["lastSeen"].as_u64().unwrap_or(0)));
+        Some(rows)
+    }
+
+    async fn session_rows(&self) -> Vec<Value> {
+        if let Some(rows) = self.session_rows_from_db().await {
+            return rows;
+        }
+        let index = self.index.read().await.clone();
+        let guard = self.inner.lock().await;
         let mut sessions: Vec<Value> = Vec::new();
         for (key, meta) in index.iter() {
             if let Some(entry) = guard.get(key) {
@@ -2841,9 +3048,9 @@ impl Store {
         sessions
     }
 
-    pub fn stats_json(&self) -> Value {
+    pub async fn stats_json(&self) -> Value {
         json!({
-            "sessions": self.session_rows(),
+            "sessions": self.session_rows().await,
             "blindTunnels": [],
             "unrecognizedPaths": {},
             "conflicts": {"sessions": 0, "events": 0},
@@ -2854,8 +3061,8 @@ impl Store {
     /// does not keep Node's cache ledger, so `grossSaved` uses landed fold
     /// events multiplied by requests after each fold; `repay` is not
     /// observable and stays zero until the host records it.
-    pub fn overview_json(&self) -> Value {
-        let rows = self.session_rows();
+    pub async fn overview_json(&self) -> Value {
+        let rows = self.session_rows().await;
         let mut live_sessions = 0u64;
         let mut requests = 0u64;
         let mut input_tokens = 0u64;
@@ -2960,12 +3167,12 @@ impl Store {
     /// naming this conversation, its ref sequence and every active block's
     /// forged summary. `None` when nothing is folded yet — an empty checkpoint
     /// may not stand in for a summary, and the caller must refuse instead.
-    pub fn authored_checkpoint(
+    pub async fn authored_checkpoint(
         &self,
         key: &str,
     ) -> Option<crate::dsh_compaction::AuthoredCheckpoint> {
-        self.ensure_loaded(key);
-        let guard = self.inner.lock().expect("session store poisoned");
+        self.ensure_loaded(key).await;
+        let guard = self.inner.lock().await;
         let entry = guard.get(key)?;
         let status = entry.session.status();
         let mut blocks = Vec::new();
@@ -3004,11 +3211,13 @@ impl Store {
     /// the model only sends labels, and a summarizer cannot summarize a label.
     /// Ranges that name blocks are left to the kernel — those carry summaries
     /// already, so an external model has nothing to add.
-    pub fn range_inputs(&self, key: &str, args: &Value) -> Vec<crate::summarizer::RangeInput> {
-        self.ensure_loaded(key);
-        let Ok(guard) = self.inner.lock() else {
-            return Vec::new();
-        };
+    pub async fn range_inputs(
+        &self,
+        key: &str,
+        args: &Value,
+    ) -> Vec<crate::summarizer::RangeInput> {
+        self.ensure_loaded(key).await;
+        let guard = self.inner.lock().await;
         let Some(entry) = guard.get(key) else {
             return Vec::new();
         };
@@ -3031,10 +3240,10 @@ impl Store {
         inputs
     }
 
-    pub fn status_json(&self, key: &str) -> Option<Value> {
-        self.ensure_loaded(key);
+    pub async fn status_json(&self, key: &str) -> Option<Value> {
+        self.ensure_loaded(key).await;
         let mut body = {
-            let guard = self.inner.lock().expect("session store poisoned");
+            let guard = self.inner.lock().await;
             guard.get(key).map(|entry| status_body(key, entry))?
         };
         if let Some(artifacts) = &self.artifacts
@@ -3046,24 +3255,29 @@ impl Store {
         Some(body)
     }
 
-    pub fn latest_status_json(&self) -> Option<Value> {
-        let latest_key = self
-            .index
-            .lock()
-            .expect("session store poisoned")
-            .iter()
-            .max_by_key(|(_, meta)| meta.last_seen)
-            .map(|(key, _)| key.clone())
-            .or_else(|| {
-                self.inner
-                    .lock()
-                    .expect("session store poisoned")
+    pub async fn latest_status_json(&self) -> Option<Value> {
+        // Read the index and drop its guard before touching `inner`: the two
+        // locks must never be nested, or a concurrent persist/status pair can
+        // deadlock. This was the original lock-order defect.
+        let indexed_key = {
+            let index = self.index.read().await;
+            index
+                .iter()
+                .max_by_key(|(_, meta)| meta.last_seen)
+                .map(|(key, _)| key.clone())
+        };
+        let latest_key = match indexed_key {
+            Some(key) => key,
+            None => {
+                let inner = self.inner.lock().await;
+                inner
                     .iter()
                     .max_by_key(|(_, entry)| entry.last_seen)
-                    .map(|(key, _)| key.clone())
-            })?;
-        self.ensure_loaded(&latest_key);
-        let guard = self.inner.lock().expect("session store poisoned");
+                    .map(|(key, _)| key.clone())?
+            }
+        };
+        self.ensure_loaded(&latest_key).await;
+        let guard = self.inner.lock().await;
         let entry = guard.get(&latest_key)?;
         let mut body = status_body(&latest_key, entry);
         if let Some(object) = body.as_object_mut() {
@@ -3073,16 +3287,14 @@ impl Store {
     }
 
     #[allow(dead_code, reason = "status predicate retained for host integrations")]
-    pub fn has(&self, key: &str) -> bool {
-        self.inner
-            .lock()
-            .expect("session store poisoned")
-            .contains_key(key)
-            || self
-                .index
-                .lock()
-                .expect("session store poisoned")
-                .contains_key(key)
+    pub async fn has(&self, key: &str) -> bool {
+        {
+            let inner = self.inner.lock().await;
+            if inner.contains_key(key) {
+                return true;
+            }
+        }
+        self.index.read().await.contains_key(key)
     }
 
     /// The context window this conversation was last prepared with.
@@ -3093,27 +3305,27 @@ impl Store {
     /// silently rebuild the session (refs, folded blocks and token counters
     /// all reset) — every `mNNNNN` the nudge just printed then becomes
     /// `unknown_ref`. Callers must reuse the stored limit instead.
-    pub fn context_limit_of(&self, key: &str) -> Option<u32> {
-        self.ensure_loaded(key);
-        let guard = self.inner.lock().expect("session store poisoned");
+    pub async fn context_limit_of(&self, key: &str) -> Option<u32> {
+        self.ensure_loaded(key).await;
+        let guard = self.inner.lock().await;
         guard.get(key).map(|entry| entry.context_limit)
     }
 
     #[cfg(test)]
-    fn loaded_count(&self) -> usize {
-        self.inner.lock().expect("session store poisoned").len()
+    async fn loaded_count(&self) -> usize {
+        self.inner.lock().await.len()
     }
 
     #[cfg(test)]
-    fn index_count(&self) -> usize {
-        self.index.lock().expect("session store poisoned").len()
+    async fn index_count(&self) -> usize {
+        self.index.read().await.len()
     }
 
     /// Snapshot for `/__bili/pricing`: models seen by live conversations.
     /// The Rust host does not ship a price registry yet, so `price` is null
     /// and `overrides` is empty; the shape matches the Node dashboard.
-    pub fn pricing_json(&self, config_path: &str) -> Value {
-        let rows = self.session_rows();
+    pub async fn pricing_json(&self, config_path: &str) -> Value {
+        let rows = self.session_rows().await;
         let mut seen: std::collections::BTreeMap<String, Option<String>> =
             std::collections::BTreeMap::new();
         for row in &rows {
@@ -4086,8 +4298,8 @@ fn separator_len(rest: &str) -> Option<usize> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn compress_line_form_string_decodes_into_ranges() {
+    #[tokio::test]
+    async fn compress_line_form_string_decodes_into_ranges() {
         // The shape the schema description and every nudge text advertise:
         // ONE plain string, one block per range, header line then summary.
         let args = json!({
@@ -4112,8 +4324,8 @@ mod tests {
         assert_eq!(ranges[1]["end"], json!("m00350"));
     }
 
-    #[test]
-    fn compress_line_form_accepts_single_ref_block_ids_and_ascii_dashes() {
+    #[tokio::test]
+    async fn compress_line_form_accepts_single_ref_block_ids_and_ascii_dashes() {
         let single = normalize_compress_args(&json!({"content": "m00200 单条\n摘要"}));
         assert_eq!(single["ranges"][0]["start"], json!("m00200"));
         assert_eq!(single["ranges"][0]["end"], json!("m00200"));
@@ -4124,8 +4336,8 @@ mod tests {
         assert_eq!(dashes["ranges"][0]["end"], json!("m00220"));
     }
 
-    #[test]
-    fn external_summaries_replace_the_model_text_in_line_form_args() {
+    #[tokio::test]
+    async fn external_summaries_replace_the_model_text_in_line_form_args() {
         let args = json!({
             "content": "m00150–m00220 认证迁移\n模型自己写的摘要。"
         });
@@ -4140,8 +4352,8 @@ mod tests {
         assert_eq!(ranges[0]["start"], json!("m00150"));
     }
 
-    #[test]
-    fn external_summaries_leave_ranges_the_chain_skipped_untouched() {
+    #[tokio::test]
+    async fn external_summaries_leave_ranges_the_chain_skipped_untouched() {
         let args = json!({
             "ranges": [
                 {"start": "m00001", "end": "m00002", "summary": "模型一"},
@@ -4159,8 +4371,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn compress_line_form_without_bounds_or_summary_is_not_guessed() {
+    #[tokio::test]
+    async fn compress_line_form_without_bounds_or_summary_is_not_guessed() {
         // No refs header → no bounds; a header without summary → nothing to
         // fold. Both stay unparsed so the tool reports the shape instead of
         // folding the wrong span.
@@ -4176,8 +4388,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn compress_json_content_shapes_still_parse() {
+    #[tokio::test]
+    async fn compress_json_content_shapes_still_parse() {
         // Regression guard: the object forms documented in the schema must
         // keep working now that the line form is decoded alongside them.
         let array = normalize_compress_args(&json!({
@@ -4195,8 +4407,8 @@ mod tests {
         assert_eq!(encoded["ranges"][0]["start"], json!("m00005"));
     }
 
-    #[test]
-    fn first_turn_does_not_inject_a_decision_marked_idle() {
+    #[tokio::test]
+    async fn first_turn_does_not_inject_a_decision_marked_idle() {
         // The pipeline always returns a decision object so a host can show the
         // pending numbers; only `should_inject` authorizes putting text in front
         // of the model. A tiny first turn must stay byte-clean.
@@ -4205,15 +4417,17 @@ mod tests {
         });
         let converted = crate::anthropic::to_core(&body).expect("valid test fixture");
         let store = Store::new();
-        let prepared = store.prepare("tiny", 200_000, &converted.messages, 80, None);
+        let prepared = store
+            .prepare("tiny", 200_000, &converted.messages, 80, None)
+            .await;
         assert!(
             prepared.nudge.is_none(),
             "kernel decision should_inject=false must not reach the wire"
         );
     }
 
-    #[test]
-    fn tool_call_reuses_the_stored_context_limit_instead_of_defaulting() {
+    #[tokio::test]
+    async fn tool_call_reuses_the_stored_context_limit_instead_of_defaulting() {
         // Wire requests prepare this conversation with the real model window
         // (262_144 for DSH), while tool calls carry no context-window header and
         // used to fall back to the bare default 200_000. `with_entry` rebuilds
@@ -4221,22 +4435,34 @@ mod tests {
         // every `mNNNNN` the nudge printed became `unknown_ref`. The tool route
         // must reuse the stored limit instead.
         let store = Store::new();
-        store.with_entry("c1", 262_144, |entry| entry.requests += 1);
-        assert_eq!(store.context_limit_of("c1"), Some(262_144));
+        store
+            .with_entry("c1", 262_144, |entry| entry.requests += 1)
+            .await;
+        assert_eq!(store.context_limit_of("c1").await, Some(262_144));
 
-        let limit = store.context_limit_of("c1").expect("wire limit persisted");
-        store.with_entry("c1", limit, |entry| entry.requests += 1);
+        let limit = store
+            .context_limit_of("c1")
+            .await
+            .expect("wire limit persisted");
+        store
+            .with_entry("c1", limit, |entry| entry.requests += 1)
+            .await;
         assert_eq!(
-            store.context_limit_of("c1"),
+            store.context_limit_of("c1").await,
             Some(262_144),
             "a tool call must not rebuild the session on a limit mismatch"
         );
-        assert_eq!(store.with_entry("c1", 262_144, |entry| entry.requests), 2);
-        assert_eq!(store.context_limit_of("unseen"), None);
+        assert_eq!(
+            store
+                .with_entry("c1", 262_144, |entry| entry.requests)
+                .await,
+            2
+        );
+        assert_eq!(store.context_limit_of("unseen").await, None);
     }
 
-    #[test]
-    fn fold_economics_multiply_by_requests_after_each_fold() {
+    #[tokio::test]
+    async fn fold_economics_multiply_by_requests_after_each_fold() {
         let mut entry = Entry {
             session: Session::new(Config::new(1_000)),
             context_limit: 1_000,
@@ -4315,8 +4541,8 @@ mod tests {
         assert_eq!(econ.net, 400 - 30);
     }
 
-    #[test]
-    fn a_landed_compress_call_records_a_fold_event() {
+    #[tokio::test]
+    async fn a_landed_compress_call_records_a_fold_event() {
         let long = "The archive explains the deployment constraint in detail. ".repeat(90);
         let body = json!({
             "messages": [
@@ -4330,18 +4556,25 @@ mod tests {
         });
         let converted = crate::anthropic::to_core(&body).expect("valid test fixture");
         let store = Store::new();
-        let first = store.prepare("ledger-live", 200_000, &converted.messages, 12_000, None);
+        let first = store
+            .prepare("ledger-live", 200_000, &converted.messages, 12_000, None)
+            .await;
         assert!(!first.ranges.is_empty() || first.messages.len() == converted.messages.len());
         let summary = "This summary keeps the deployment decision, the rejected alternative, and the files touched.";
-        let (_, outcome, blocks) = store.tool(
-            "ledger-live",
-            200_000,
-            "compress",
-            &json!({"ranges": [{"start": "m00001", "end": "m00003", "summary": summary}]}),
-        );
+        let (_, outcome, blocks) = store
+            .tool(
+                "ledger-live",
+                200_000,
+                "compress",
+                &json!({"ranges": [{"start": "m00001", "end": "m00003", "summary": summary}]}),
+            )
+            .await;
         assert_eq!(outcome, Some("applied"), "compress should land");
         assert_eq!(blocks, Some(1));
-        let status = store.status_json("ledger-live").expect("session exists");
+        let status = store
+            .status_json("ledger-live")
+            .await
+            .expect("session exists");
         assert_eq!(status["foldCount"], 1);
         assert_eq!(status["hasFoldData"], true);
         assert!(status["grossSaved"].as_i64().unwrap_or(0) >= 0);
@@ -4349,8 +4582,10 @@ mod tests {
 
         // One later request turns the landed fold into accumulated gross
         // savings: (S - sigma) × requestsAfter.
-        store.prepare("ledger-live", 200_000, &converted.messages, 12_000, None);
-        let overview = store.overview_json();
+        store
+            .prepare("ledger-live", 200_000, &converted.messages, 12_000, None)
+            .await;
+        let overview = store.overview_json().await;
         assert_eq!(overview["foldsTotal"], 1);
         assert_eq!(overview["hasFoldData"], true);
         assert!(
@@ -4359,8 +4594,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_per_call_summary_ceiling_lets_an_over_long_summary_land() {
+    #[tokio::test]
+    async fn a_per_call_summary_ceiling_lets_an_over_long_summary_land() {
         let long = "The archive explains the deployment constraint in detail. ".repeat(90);
         let body = json!({
             "messages": [
@@ -4374,18 +4609,22 @@ mod tests {
         });
         let converted = crate::anthropic::to_core(&body).expect("valid test fixture");
         let store = Store::new();
-        store.prepare("ceiling-live", 200_000, &converted.messages, 12_000, None);
+        store
+            .prepare("ceiling-live", 200_000, &converted.messages, 12_000, None)
+            .await;
         // Over the kernel default of 20 000 chars: exactly the shape the Node
         // host rejected as a whole batch (bili #7762).
         let summary = "- The archive recorded the deployment constraint and the run's file list. "
             .repeat(400);
 
-        let (text, outcome, _) = store.tool(
-            "ceiling-live",
-            200_000,
-            "compress",
-            &json!({"ranges": [{"start": "m00001", "end": "m00003", "summary": summary}]}),
-        );
+        let (text, outcome, _) = store
+            .tool(
+                "ceiling-live",
+                200_000,
+                "compress",
+                &json!({"ranges": [{"start": "m00001", "end": "m00003", "summary": summary}]}),
+            )
+            .await;
         assert_eq!(outcome, Some("refused"), "{text}");
         assert!(text.contains("maximum is 20000"), "{text}");
         assert!(
@@ -4394,35 +4633,44 @@ mod tests {
         );
 
         // Same summary under an explicit per-call ceiling: the fold lands.
-        let (text, outcome, blocks) = store.tool(
-            "ceiling-live",
-            200_000,
-            "compress",
-            &json!({
-                "summaryMaxChars": 40_000,
-                "ranges": [{"start": "m00001", "end": "m00003", "summary": summary}]
-            }),
-        );
+        let (text, outcome, blocks) = store
+            .tool(
+                "ceiling-live",
+                200_000,
+                "compress",
+                &json!({
+                    "summaryMaxChars": 40_000,
+                    "ranges": [{"start": "m00001", "end": "m00003", "summary": summary}]
+                }),
+            )
+            .await;
         assert_eq!(outcome, Some("applied"), "{text}");
         assert_eq!(blocks, Some(1));
-        let status = store.status_json("ceiling-live").expect("session exists");
+        let status = store
+            .status_json("ceiling-live")
+            .await
+            .expect("session exists");
         assert_eq!(status["foldCount"], 1);
 
         // The ceiling is per call, not per session: a later fold is back under
         // the config default, so the same summary is refused again.
-        store.prepare("ceiling-live", 200_000, &converted.messages, 12_000, None);
-        let (text, outcome, _) = store.tool(
-            "ceiling-live",
-            200_000,
-            "compress",
-            &json!({"ranges": [{"start": "m00004", "end": "m00006", "summary": summary}]}),
-        );
+        store
+            .prepare("ceiling-live", 200_000, &converted.messages, 12_000, None)
+            .await;
+        let (text, outcome, _) = store
+            .tool(
+                "ceiling-live",
+                200_000,
+                "compress",
+                &json!({"ranges": [{"start": "m00004", "end": "m00006", "summary": summary}]}),
+            )
+            .await;
         assert_eq!(outcome, Some("refused"), "{text}");
         assert!(text.contains("maximum is 20000"), "{text}");
     }
 
-    #[test]
-    fn summary_max_chars_reads_the_raw_args_and_ignores_nonsense() {
+    #[tokio::test]
+    async fn summary_max_chars_reads_the_raw_args_and_ignores_nonsense() {
         assert_eq!(
             summary_max_chars(&json!({"summaryMaxChars": 9_000})),
             Some(9_000)
@@ -4447,8 +4695,8 @@ mod tests {
         assert_eq!(summary_max_chars(&json!({})), None);
     }
 
-    #[test]
-    fn a_repeated_nudge_carries_the_compact_rules_instead_of_the_full_sheet() {
+    #[tokio::test]
+    async fn a_repeated_nudge_carries_the_compact_rules_instead_of_the_full_sheet() {
         let full = nudge_prompts(0);
         assert!(
             full.how_to_compress_rules.chars().count() > 1_000,
@@ -4464,8 +4712,8 @@ mod tests {
         assert_eq!(repeat.compress_philosophy, full.compress_philosophy);
     }
 
-    #[test]
-    fn protocol_names_map_onto_the_kernel_protocol() {
+    #[tokio::test]
+    async fn protocol_names_map_onto_the_kernel_protocol() {
         assert!(matches!(
             protocol_named("anthropic"),
             Some(billion_context::Protocol::Anthropic)
@@ -4481,8 +4729,8 @@ mod tests {
         assert!(protocol_named("unknown").is_none());
     }
 
-    #[test]
-    fn a_fold_carries_the_user_intent_its_summary_dropped() {
+    #[tokio::test]
+    async fn a_fold_carries_the_user_intent_its_summary_dropped() {
         let long = "The archive explains the deployment constraint in detail. ".repeat(90);
         let intent = "Keep the export budget at 25 USD per run. Never raise it without asking.";
         let body = json!({
@@ -4494,18 +4742,25 @@ mod tests {
         });
         let converted = crate::anthropic::to_core(&body).expect("valid test fixture");
         let store = Store::new();
-        store.prepare("carry-live", 200_000, &converted.messages, 12_000, None);
+        store
+            .prepare("carry-live", 200_000, &converted.messages, 12_000, None)
+            .await;
         let summary = "- Folded the export run: the ledger wrote three rows and the new store path was exercised end to end.";
-        let (text, outcome, blocks) = store.tool(
-            "carry-live",
-            200_000,
-            "compress",
-            &json!({"ranges": [{"start": "m00001", "end": "m00003", "summary": summary}]}),
-        );
+        let (text, outcome, blocks) = store
+            .tool(
+                "carry-live",
+                200_000,
+                "compress",
+                &json!({"ranges": [{"start": "m00001", "end": "m00003", "summary": summary}]}),
+            )
+            .await;
         assert_eq!(outcome, Some("applied"), "{text}");
         assert_eq!(blocks, Some(1));
         assert!(text.contains("host-carried user intent: 1"), "{text}");
-        let status = store.status_json("carry-live").expect("session exists");
+        let status = store
+            .status_json("carry-live")
+            .await
+            .expect("session exists");
         let block_summary = status["blocks"][0]["summary"].as_str().expect("summary");
         assert!(block_summary.starts_with(summary), "{block_summary}");
         assert!(
@@ -4520,8 +4775,8 @@ mod tests {
         assert_eq!(status["compaction"]["intent_anchors_carried"], 1);
     }
 
-    #[test]
-    fn a_summary_that_already_cites_the_user_turn_gains_no_carried_section() {
+    #[tokio::test]
+    async fn a_summary_that_already_cites_the_user_turn_gains_no_carried_section() {
         let long = "The archive explains the deployment constraint in detail. ".repeat(90);
         let body = json!({
             "messages": [
@@ -4532,25 +4787,32 @@ mod tests {
         });
         let converted = crate::anthropic::to_core(&body).expect("valid test fixture");
         let store = Store::new();
-        store.prepare("cite-live", 200_000, &converted.messages, 12_000, None);
+        store
+            .prepare("cite-live", 200_000, &converted.messages, 12_000, None)
+            .await;
         let summary =
             "- The user (m00001) fixed the deployment constraint; the exit path was traced twice.";
-        let (_, outcome, blocks) = store.tool(
-            "cite-live",
-            200_000,
-            "compress",
-            &json!({"ranges": [{"start": "m00001", "end": "m00003", "summary": summary}]}),
-        );
+        let (_, outcome, blocks) = store
+            .tool(
+                "cite-live",
+                200_000,
+                "compress",
+                &json!({"ranges": [{"start": "m00001", "end": "m00003", "summary": summary}]}),
+            )
+            .await;
         assert_eq!(outcome, Some("applied"));
         assert_eq!(blocks, Some(1));
-        let status = store.status_json("cite-live").expect("session exists");
+        let status = store
+            .status_json("cite-live")
+            .await
+            .expect("session exists");
         let block_summary = status["blocks"][0]["summary"].as_str().expect("summary");
         assert_eq!(block_summary, summary);
         assert_eq!(status["compaction"]["intent_anchors_carried"], 0);
     }
 
-    #[test]
-    fn a_summary_that_echoes_the_instructions_is_refused_before_anything_folds() {
+    #[tokio::test]
+    async fn a_summary_that_echoes_the_instructions_is_refused_before_anything_folds() {
         let long = "The archive explains the deployment constraint in detail. ".repeat(90);
         let body = json!({
             "messages": [
@@ -4561,14 +4823,18 @@ mod tests {
         });
         let converted = crate::anthropic::to_core(&body).expect("valid test fixture");
         let store = Store::new();
-        store.prepare("echo-live", 200_000, &converted.messages, 12_000, None);
+        store
+            .prepare("echo-live", 200_000, &converted.messages, 12_000, None)
+            .await;
         let echo = "- Follow the rules: keep verbatim paths, name user intent with a ref, and list open objectives whenever a summary is written.";
-        let (text, outcome, blocks) = store.tool(
-            "echo-live",
-            200_000,
-            "compress",
-            &json!({"ranges": [{"start": "m00001", "end": "m00003", "summary": echo}]}),
-        );
+        let (text, outcome, blocks) = store
+            .tool(
+                "echo-live",
+                200_000,
+                "compress",
+                &json!({"ranges": [{"start": "m00001", "end": "m00003", "summary": echo}]}),
+            )
+            .await;
         assert_eq!(outcome, Some("refused"), "{text}");
         assert_eq!(blocks, Some(0));
         assert!(text.contains("Compression FAILED"), "{text}");
@@ -4576,13 +4842,16 @@ mod tests {
             text.contains("echoes the compression instructions"),
             "{text}"
         );
-        let status = store.status_json("echo-live").expect("session exists");
+        let status = store
+            .status_json("echo-live")
+            .await
+            .expect("session exists");
         assert_eq!(status["blockCount"], 0);
         assert_eq!(status["compaction"]["summary_quality_refused"], 1);
     }
 
-    #[test]
-    fn the_authored_checkpoint_needs_an_active_block_and_renders_its_summary() {
+    #[tokio::test]
+    async fn the_authored_checkpoint_needs_an_active_block_and_renders_its_summary() {
         let long = "The archive explains the deployment constraint in detail. ".repeat(90);
         let body = json!({
             "messages": [
@@ -4596,24 +4865,29 @@ mod tests {
         });
         let converted = crate::anthropic::to_core(&body).expect("valid test fixture");
         let store = Store::new();
-        store.prepare("precheck-live", 200_000, &converted.messages, 12_000, None);
+        store
+            .prepare("precheck-live", 200_000, &converted.messages, 12_000, None)
+            .await;
         assert!(
-            store.authored_checkpoint("precheck-live").is_none(),
+            store.authored_checkpoint("precheck-live").await.is_none(),
             "nothing folded yet means no checkpoint to answer with"
         );
 
         let summary = "Deployment decision: keep the JSON snapshot store and the proven ledger.";
-        let (_, outcome, blocks) = store.tool(
-            "precheck-live",
-            200_000,
-            "compress",
-            &json!({"ranges": [{"start": "m00001", "end": "m00003", "summary": summary}]}),
-        );
+        let (_, outcome, blocks) = store
+            .tool(
+                "precheck-live",
+                200_000,
+                "compress",
+                &json!({"ranges": [{"start": "m00001", "end": "m00003", "summary": summary}]}),
+            )
+            .await;
         assert_eq!(outcome, Some("applied"), "compress should land");
         assert_eq!(blocks, Some(1));
 
         let checkpoint = store
             .authored_checkpoint("precheck-live")
+            .await
             .expect("a landed fold is answerable");
         assert_eq!(checkpoint.blocks, vec!["b1".to_string()]);
         assert!(
@@ -4630,10 +4904,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn prune_artifact_refs_are_scoped_to_the_request_window() {
+    #[tokio::test]
+    async fn prune_artifact_refs_are_scoped_to_the_request_window() {
         let dir = std::env::temp_dir().join(format!("bili-rust-prune-refs-{}", now_ms()));
-        let store = Store::with_dir(dir.clone());
+        let store = Store::with_dir(dir.clone()).await;
         let artifacts = store.artifacts.as_ref().expect("artifact store");
         let from = now_ms();
         let meta = artifacts
@@ -4654,13 +4928,15 @@ mod tests {
             pruned_ids: vec!["m3".to_string()],
             ..PruneReport::default()
         };
-        let (refs, status) = store.resolve_prune_artifacts(&report, from, to);
+        let (refs, status) = store.resolve_prune_artifacts(&report, from, to).await;
         assert_eq!(refs, vec![meta.artifact_id.clone()]);
         assert_eq!(status, "prune_report_proven");
 
         // The message mapping exists, but a window before the write cannot
         // prove this request created the artifact.
-        let (refs, status) = store.resolve_prune_artifacts(&report, 0, from.saturating_sub(1));
+        let (refs, status) = store
+            .resolve_prune_artifacts(&report, 0, from.saturating_sub(1))
+            .await;
         assert!(refs.is_empty());
         assert_eq!(status, "unavailable");
 
@@ -4669,74 +4945,113 @@ mod tests {
             artifact_writes: 0,
             ..PruneReport::default()
         };
-        let (refs, status) = store.resolve_prune_artifacts(&quiet, from, to);
+        let (refs, status) = store.resolve_prune_artifacts(&quiet, from, to).await;
         assert!(refs.is_empty());
         assert_eq!(status, "no_artifact_writes");
     }
 
-    #[test]
-    fn snapshots_are_indexed_without_loading_state() {
+    #[tokio::test]
+    async fn snapshots_are_indexed_without_loading_state() {
         let body = json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "lazy restore"}]}]});
         let converted = crate::anthropic::to_core(&body).expect("valid test fixture");
         let dir = std::env::temp_dir().join(format!("bili-rust-lazy-{}", now_ms()));
         {
-            let store = Store::with_dir(dir.clone());
-            store.prepare("lazy-key", 200_000, &converted.messages, 120, None);
+            let store = Store::with_dir(dir.clone()).await;
+            store
+                .prepare("lazy-key", 200_000, &converted.messages, 120, None)
+                .await;
         }
-        let store = Store::with_dir(dir.clone());
+        let store = Store::with_dir(dir.clone()).await;
         assert_eq!(
-            store.loaded_count(),
+            store.loaded_count().await,
             0,
             "startup must not materialize state"
         );
-        assert_eq!(store.index_count(), 1);
-        let stats = store.stats_json();
+        assert_eq!(store.index_count().await, 1);
+        let stats = store.stats_json().await;
         assert_eq!(stats["sessions"].as_array().map(Vec::len), Some(1));
-        assert_eq!(store.loaded_count(), 0, "stats must stay lazy");
-        let status = store.status_json("lazy-key").expect("indexed session");
+        assert_eq!(store.loaded_count().await, 0, "stats must stay lazy");
+        let status = store
+            .status_json("lazy-key")
+            .await
+            .expect("indexed session");
         assert_eq!(status["ok"], true);
-        assert_eq!(store.loaded_count(), 1, "status materializes one session");
-        assert_eq!(store.storage_json()["sessions"], 1);
+        assert_eq!(
+            store.loaded_count().await,
+            1,
+            "status materializes one session"
+        );
+        assert_eq!(store.storage_json().await["sessions"], 1);
 
-        // A pre-index snapshot is migrated once, then dropped again.
-        let _ = fs::remove_file(dir.join(Store::meta_name("lazy-key")));
-        let migrated = Store::with_dir(dir.clone());
-        assert_eq!(migrated.loaded_count(), 0);
-        assert_eq!(migrated.index_count(), 1);
-        assert!(dir.join(Store::meta_name("lazy-key")).exists());
+        // A legacy JSON snapshot is imported once into SQLite, without
+        // materializing the session into memory.
+        let bytes = store
+            .db
+            .as_ref()
+            .expect("sqlite backend")
+            .snapshot("lazy-key")
+            .await
+            .expect("snapshot read")
+            .expect("snapshot body");
+        let meta = store
+            .index
+            .read()
+            .await
+            .get("lazy-key")
+            .cloned()
+            .expect("indexed meta");
+        let legacy = std::env::temp_dir().join(format!("bili-rust-legacy-import-{}", now_ms()));
+        fs::create_dir_all(&legacy).expect("legacy dir");
+        fs::write(legacy.join(Store::snapshot_name("lazy-key")), &bytes).expect("legacy snapshot");
+        fs::write(
+            legacy.join(Store::meta_name("lazy-key")),
+            serde_json::to_vec(&meta).expect("legacy meta"),
+        )
+        .expect("legacy meta write");
+        let migrated = Store::with_dir(legacy.clone()).await;
+        assert_eq!(migrated.loaded_count().await, 0);
+        assert_eq!(migrated.index_count().await, 1);
+        assert!(legacy.join("sessions.db").exists());
+        let _ = fs::remove_dir_all(legacy);
         let _ = fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn cache_hit_pct_is_cumulative_not_a_single_request_rate() {
+    #[tokio::test]
+    async fn cache_hit_pct_is_cumulative_not_a_single_request_rate() {
         let store = Store::new();
-        store.with_entry("hit-rate", 200_000, |entry| {
-            entry.protocol = "anthropic".to_string();
-            entry.upstream = "http://127.0.0.1:9".to_string();
-        });
+        store
+            .with_entry("hit-rate", 200_000, |entry| {
+                entry.protocol = "anthropic".to_string();
+                entry.upstream = "http://127.0.0.1:9".to_string();
+            })
+            .await;
         // Two responses: request 1 hit 900 of 1000 prompt tokens, request 2 hit
         // 10 of 100. The conversation ratio is 910 / 1100 = 82.7 -> 83%.
-        store.record_usage(
-            "hit-rate",
-            Some("m"),
-            Usage {
-                input: 100,
-                cached: 900,
-                output: 5,
-                context: 1000,
-            },
-        );
-        store.record_usage(
-            "hit-rate",
-            Some("m"),
-            Usage {
-                input: 90,
-                cached: 10,
-                output: 1,
-                context: 100,
-            },
-        );
-        let stats = store.stats_json();
+        store
+            .record_usage(
+                "hit-rate",
+                Some("m"),
+                Usage {
+                    input: 100,
+                    cached: 900,
+                    output: 5,
+                    context: 1000,
+                },
+            )
+            .await;
+        store
+            .record_usage(
+                "hit-rate",
+                Some("m"),
+                Usage {
+                    input: 90,
+                    cached: 10,
+                    output: 1,
+                    context: 100,
+                },
+            )
+            .await;
+        let stats = store.stats_json().await;
         let row = stats["sessions"]
             .as_array()
             .expect("stats rows")
@@ -4752,11 +5067,13 @@ mod tests {
         assert_eq!(row["cacheHitPct"], 83);
 
         // A conversation without a usage sample must not read as 0%.
-        store.with_entry("no-samples", 200_000, |entry| {
-            entry.protocol = "anthropic".to_string();
-            entry.upstream = "http://127.0.0.1:9".to_string();
-        });
-        let stats = store.stats_json();
+        store
+            .with_entry("no-samples", 200_000, |entry| {
+                entry.protocol = "anthropic".to_string();
+                entry.upstream = "http://127.0.0.1:9".to_string();
+            })
+            .await;
+        let stats = store.stats_json().await;
         let empty = stats["sessions"]
             .as_array()
             .expect("stats rows")
@@ -4767,57 +5084,70 @@ mod tests {
         assert_eq!(empty["cacheHitPctScope"], "cumulative");
     }
 
-    #[test]
-    fn legacy_snapshot_stays_null_after_a_new_request() {
-        let dir = std::env::temp_dir().join(format!("bili-rust-legacy-hit-{}", now_ms()));
+    #[tokio::test]
+    async fn legacy_snapshot_stays_null_after_a_new_request() {
+        let source = std::env::temp_dir().join(format!("bili-rust-legacy-src-{}", now_ms()));
         let key = "legacy-hit";
-        {
-            let store = Store::with_dir(dir.clone());
-            store.with_entry(key, 200_000, |entry| {
-                entry.protocol = "anthropic".to_string();
-                entry.upstream = "http://127.0.0.1:9".to_string();
-            });
-            store.record_usage(
+        let bytes = {
+            let store = Store::with_dir(source.clone()).await;
+            store
+                .with_entry(key, 200_000, |entry| {
+                    entry.protocol = "anthropic".to_string();
+                    entry.upstream = "http://127.0.0.1:9".to_string();
+                })
+                .await;
+            store
+                .record_usage(
+                    key,
+                    Some("m"),
+                    Usage {
+                        input: 100,
+                        cached: 900,
+                        output: 5,
+                        context: 1000,
+                    },
+                )
+                .await;
+            store
+                .db
+                .as_ref()
+                .expect("sqlite backend")
+                .snapshot(key)
+                .await
+                .expect("snapshot read")
+                .expect("snapshot body")
+        };
+        // Simulate a snapshot written before D-2.2: the cumulative denominator
+        // and its completeness marker are absent.
+        let mut value: Value = serde_json::from_slice(&bytes).expect("snapshot json");
+        let object = value.as_object_mut().expect("snapshot object");
+        object.remove("context_tokens_total");
+        object.remove("context_tokens_total_complete");
+        let dir = std::env::temp_dir().join(format!("bili-rust-legacy-hit-{}", now_ms()));
+        fs::create_dir_all(&dir).expect("legacy dir");
+        fs::write(
+            dir.join(Store::snapshot_name(key)),
+            serde_json::to_vec(&value).expect("snapshot bytes"),
+        )
+        .expect("legacy snapshot");
+        let _ = fs::remove_dir_all(source);
+
+        let store = Store::with_dir(dir.clone()).await;
+        store.with_entry(key, 200_000, |_| ()).await;
+        // New data alone cannot prove the pre-D-2.2 denominator history.
+        store
+            .record_usage(
                 key,
                 Some("m"),
                 Usage {
-                    input: 100,
-                    cached: 900,
-                    output: 5,
-                    context: 1000,
+                    input: 90,
+                    cached: 10,
+                    output: 1,
+                    context: 100,
                 },
-            );
-        }
-        // Simulate files written before D-2.2: the cumulative denominator and
-        // its completeness marker are absent from both the snapshot and the
-        // lightweight meta index.
-        for path in [
-            dir.join(Store::snapshot_name(key)),
-            dir.join(Store::meta_name(key)),
-        ] {
-            let text = fs::read_to_string(&path).expect("prepared snapshot exists");
-            let mut value: Value = serde_json::from_str(&text).expect("snapshot json");
-            let object = value.as_object_mut().expect("snapshot object");
-            object.remove("context_tokens_total");
-            object.remove("context_tokens_total_complete");
-            fs::write(&path, serde_json::to_vec(&value).expect("snapshot bytes"))
-                .expect("rewrite old-format snapshot");
-        }
-
-        let store = Store::with_dir(dir.clone());
-        store.with_entry(key, 200_000, |_| ());
-        // New data alone cannot prove the pre-D-2.2 denominator history.
-        store.record_usage(
-            key,
-            Some("m"),
-            Usage {
-                input: 90,
-                cached: 10,
-                output: 1,
-                context: 100,
-            },
-        );
-        let stats = store.stats_json();
+            )
+            .await;
+        let stats = store.stats_json().await;
         let row = stats["sessions"]
             .as_array()
             .expect("stats rows")
@@ -4831,50 +5161,57 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn session_survives_a_restart_through_snapshots() {
+    #[tokio::test]
+    async fn session_survives_a_restart_through_snapshots() {
         let body = json!({
             "messages": [{"role": "user", "content": [{"type": "text", "text": "hello persistence"}]}]
         });
         let converted = crate::anthropic::to_core(&body).expect("valid test fixture");
         let dir = std::env::temp_dir().join(format!("bili-rust-persist-{}", now_ms()));
         {
-            let store = Store::with_dir(dir.clone());
-            store.prepare(
-                "restart-key",
-                200_000,
-                &converted.messages,
-                40,
-                Some("gpt-test".into()),
-            );
-            store.record_usage(
-                "restart-key",
-                Some("gpt-test"),
-                Usage {
-                    input: 120,
-                    cached: 40,
-                    output: 8,
-                    context: 120,
-                },
-            );
-            let status = store.status_json("restart-key").unwrap();
+            let store = Store::with_dir(dir.clone()).await;
+            store
+                .prepare(
+                    "restart-key",
+                    200_000,
+                    &converted.messages,
+                    40,
+                    Some("gpt-test".into()),
+                )
+                .await;
+            store
+                .record_usage(
+                    "restart-key",
+                    Some("gpt-test"),
+                    Usage {
+                        input: 120,
+                        cached: 40,
+                        output: 8,
+                        context: 120,
+                    },
+                )
+                .await;
+            let status = store.status_json("restart-key").await.unwrap();
             assert_eq!(status["requests"], 1);
             assert_eq!(status["contextTokens"], 120);
             assert_eq!(status["contextTokensSource"], "usage");
         }
         {
-            let store = Store::with_dir(dir.clone());
-            let status = store.status_json("restart-key").expect("snapshot restored");
+            let store = Store::with_dir(dir.clone()).await;
+            let status = store
+                .status_json("restart-key")
+                .await
+                .expect("snapshot restored");
             assert_eq!(status["requests"], 1);
             assert_eq!(status["contextTokens"], 120);
             assert_eq!(status["contextTokensSource"], "usage");
-            assert_eq!(store.storage_json()["sessions"], 1);
+            assert_eq!(store.storage_json().await["sessions"], 1);
         }
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn store_level_timeline_separates_cooldown_bypass_and_expiry() {
+    #[tokio::test]
+    async fn store_level_timeline_separates_cooldown_bypass_and_expiry() {
         fn conversation(tools: usize) -> Vec<Message> {
             let mut messages = vec![Message::text(
                 "m-large-user",
@@ -4908,37 +5245,39 @@ mod tests {
             growth_ratio: 0.05,
             ..PrunePolicy::default()
         };
-        let store = Store::with_dir_and_policy(dir.clone(), policy);
+        let store = Store::with_dir_and_policy(dir.clone(), policy).await;
         let context_limit = 40_000;
         let fixed_overhead = 800;
-        let run = |tools: usize| {
+        let run = async |tools: usize| {
             let messages = conversation(tools);
             let raw = estimate_messages_tokens(&messages);
-            store.prepare_with_budget(
-                "timeline",
-                context_limit,
-                &messages,
-                raw,
-                fixed_overhead,
-                None,
-            )
+            store
+                .prepare_with_budget(
+                    "timeline",
+                    context_limit,
+                    &messages,
+                    raw,
+                    fixed_overhead,
+                    None,
+                )
+                .await
         };
 
-        let first = run(2);
+        let first = run(2).await;
         assert!(first.prune_triggered);
         assert_eq!(first.prune.as_ref().unwrap().pruned_items, 2);
         assert_eq!(first.prune_decision.reason, "high_watermark");
 
         // Same raw transcript: the host resend is restubbed, but the cooldown
         // must still block a second prune.
-        let second = run(2);
+        let second = run(2).await;
         assert!(!second.prune_triggered);
         assert!(second.prune_decision.cooldown_blocked);
         assert!(!second.prune_decision.growth_bypass);
 
         // A genuinely new oversized result grows the effective projection past
         // the growth threshold, which legitimately bypasses the cooldown.
-        let third = run(3);
+        let third = run(3).await;
         assert!(third.prune_triggered);
         assert!(third.prune_decision.growth_bypass);
         assert!(!third.prune_decision.cooldown_blocked);
@@ -4948,23 +5287,23 @@ mod tests {
         );
 
         // A second new result does the same on the next request.
-        let fourth = run(4);
+        let fourth = run(4).await;
         assert!(fourth.prune_triggered);
         assert!(fourth.prune_decision.growth_bypass);
 
         // Without fresh growth the cooldown blocks twice more.
-        assert!(!run(4).prune_triggered);
-        assert!(!run(4).prune_triggered);
+        assert!(!run(4).await.prune_triggered);
+        assert!(!run(4).await.prune_triggered);
 
         // Three requests after the last landed prune, the cooldown expires and
         // the high-water check runs again even with zero growth.
-        let expired = run(4);
+        let expired = run(4).await;
         assert!(expired.prune_decision.triggered);
         assert!(!expired.prune_decision.cooldown_blocked);
         assert!(!expired.prune_decision.growth_bypass);
         assert!(!expired.prune_triggered, "all remaining tools are stubs");
 
-        let status = store.status_json("timeline").expect("status");
+        let status = store.status_json("timeline").await.expect("status");
         assert_eq!(status["compaction"]["prune_runs"], 3);
         assert_eq!(status["compaction"]["prune_items"], 4);
         assert_eq!(status["cooldownBlocked"], 3);
@@ -4974,15 +5313,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn host_prune_records_metrics_and_keeps_stable_refs() {
+    #[tokio::test]
+    async fn host_prune_records_metrics_and_keeps_stable_refs() {
         let dir = std::env::temp_dir().join(format!("bili-rust-prune-{}", now_ms()));
         let policy = PrunePolicy {
             enabled: true,
             min_tokens: 1,
             ..PrunePolicy::production()
         };
-        let store = Store::with_dir_and_policy(dir.clone(), policy);
+        let store = Store::with_dir_and_policy(dir.clone(), policy).await;
         let mut messages = vec![
             Message::text("m1", billion_context::Role::User, "run it"),
             Message::tool_call("m2", "Bash", "c1", "{}"),
@@ -4998,9 +5337,11 @@ mod tests {
         }
         // Warm-up by itself must not hit the emergency truncation latch; use a
         // generous limit so the later 20k prune is the only pressure event.
-        store.prepare("prune-key", 200_000, &messages, 1_000, None);
+        store
+            .prepare("prune-key", 200_000, &messages, 1_000, None)
+            .await;
         let reference_before = {
-            let guard = store.inner.lock().expect("session store poisoned");
+            let guard = store.inner.lock().await;
             let entry = guard.get("prune-key").expect("session");
             entry
                 .session
@@ -5008,10 +5349,12 @@ mod tests {
                 .refs
                 .ref_of(&billion_context::MessageId::new("m3"))
         };
-        let prepared = store.prepare("prune-key", 20_000, &messages, 20_000, None);
+        let prepared = store
+            .prepare("prune-key", 20_000, &messages, 20_000, None)
+            .await;
         assert_eq!(prepared.pruned_ids, vec!["m3".to_string()]);
         let reference_after = {
-            let guard = store.inner.lock().expect("session store poisoned");
+            let guard = store.inner.lock().await;
             let entry = guard.get("prune-key").expect("session");
             entry
                 .session
@@ -5037,36 +5380,41 @@ mod tests {
         };
         assert_eq!(&**call_id, "c1");
         assert!(content.starts_with("[artifact "));
-        let status = store.status_json("prune-key").expect("status");
+        let status = store.status_json("prune-key").await.expect("status");
         assert_eq!(status["compaction"]["prune_items"], 1);
         assert_eq!(status["compaction"]["artifact_writes"], 1);
-        let (text, outcome, _) =
-            store.tool("prune-key", 20_000, "artifact_info", &json!({"ref": "m3"}));
+        let (text, outcome, _) = store
+            .tool("prune-key", 20_000, "artifact_info", &json!({"ref": "m3"}))
+            .await;
         assert_eq!(outcome, Some("success"));
         assert!(text.contains("a_"));
-        let (text, outcome, _) = store.tool(
-            "prune-key",
-            20_000,
-            "artifact_read",
-            &json!({"ref": "m3", "offset": 0, "limit": 64}),
-        );
+        let (text, outcome, _) = store
+            .tool(
+                "prune-key",
+                20_000,
+                "artifact_read",
+                &json!({"ref": "m3", "offset": 0, "limit": 64}),
+            )
+            .await;
         assert_eq!(outcome, Some("success"));
         assert!(text.contains("next_offset"));
-        let (text, outcome, _) = store.tool(
-            "prune-key",
-            20_000,
-            "artifact_search",
-            &json!({"ref": "m3", "query": "q", "limit": 2}),
-        );
+        let (text, outcome, _) = store
+            .tool(
+                "prune-key",
+                20_000,
+                "artifact_search",
+                &json!({"ref": "m3", "query": "q", "limit": 2}),
+            )
+            .await;
         assert_eq!(outcome, Some("success"));
         assert!(text.contains("hits"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn artifact_id_from_another_conversation_is_refused() {
+    #[tokio::test]
+    async fn artifact_id_from_another_conversation_is_refused() {
         let dir = std::env::temp_dir().join(format!("bili-rust-owner-{}", now_ms()));
-        let store = Store::with_dir(dir.clone());
+        let store = Store::with_dir(dir.clone()).await;
         let artifacts = store.artifacts.as_ref().expect("artifact store");
         let a = artifacts
             .put("A payload", "m-a", None, Some("Bash"), None)
@@ -5086,33 +5434,37 @@ mod tests {
             "c1",
             format!("[artifact {}] source m-b", b.artifact_id),
         )];
-        store.prepare("conv-a", 200_000, &messages_a, 1, None);
-        store.prepare("conv-b", 200_000, &messages_b, 1, None);
+        store.prepare("conv-a", 200_000, &messages_a, 1, None).await;
+        store.prepare("conv-b", 200_000, &messages_b, 1, None).await;
 
-        let (text, outcome, _) = store.tool(
-            "conv-a",
-            200_000,
-            "artifact_info",
-            &json!({"artifact_id": b.artifact_id}),
-        );
+        let (text, outcome, _) = store
+            .tool(
+                "conv-a",
+                200_000,
+                "artifact_info",
+                &json!({"artifact_id": b.artifact_id}),
+            )
+            .await;
         assert_ne!(outcome, Some("success"));
         assert!(text.contains("not owned by this conversation"), "{text}");
         let audit =
             std::fs::read_to_string(dir.join("artifacts").join("audit.jsonl")).expect("audit");
         assert!(audit.contains("refuse_access"), "{audit}");
         assert!(audit.contains("conv-a"), "{audit}");
-        let (text, outcome, _) = store.tool(
-            "conv-a",
-            200_000,
-            "artifact_info",
-            &json!({"artifact_id": a.artifact_id}),
-        );
+        let (text, outcome, _) = store
+            .tool(
+                "conv-a",
+                200_000,
+                "artifact_info",
+                &json!({"artifact_id": a.artifact_id}),
+            )
+            .await;
         assert_eq!(outcome, Some("success"), "{text}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn quota_rejection_during_prune_leaves_no_artifact_stub() {
+    #[tokio::test]
+    async fn quota_rejection_during_prune_leaves_no_artifact_stub() {
         let dir = std::env::temp_dir().join(format!("bili-rust-quota-stub-{}", now_ms()));
         let policy = PrunePolicy {
             enabled: true,
@@ -5124,7 +5476,7 @@ mod tests {
             cooldown_requests: 0,
             growth_ratio: 0.0,
         };
-        let mut store = Store::with_dir_and_policy(dir.clone(), policy);
+        let mut store = Store::with_dir_and_policy(dir.clone(), policy).await;
         // Force a store that cannot accept the 5KB tool result.
         store.artifacts = Some(ArtifactStore::with_quota(&dir, 8));
         let mut messages = vec![Message::tool_result(
@@ -5140,7 +5492,7 @@ mod tests {
                 "recent",
             ));
         }
-        let prepared = store.prepare("quota-key", 1_000, &messages, 1, None);
+        let prepared = store.prepare("quota-key", 1_000, &messages, 1, None).await;
         for message in &prepared.messages {
             if let Content::ToolResult { content, .. } = &message.content {
                 assert!(
@@ -5150,14 +5502,14 @@ mod tests {
                 );
             }
         }
-        let status = store.status_json("quota-key").expect("status");
+        let status = store.status_json("quota-key").await.expect("status");
         assert_eq!(status["compaction"]["artifact_writes"], 0);
         assert_eq!(status["compaction"]["prune_items"], 0);
         let _ = fs::remove_dir_all(dir);
     }
 
-    fn emergency_latched(store: &Store, key: &str) -> bool {
-        let guard = store.inner.lock().expect("session store poisoned");
+    async fn emergency_latched(store: &Store, key: &str) -> bool {
+        let guard = store.inner.lock().await;
         guard
             .get(key)
             .is_some_and(|entry| !entry.session.state().nudge.truncate_latch.is_empty())
@@ -5173,14 +5525,14 @@ mod tests {
             .unwrap_or_default()
     }
 
-    #[test]
-    fn emergency_truncate_alone_latches_and_rewrites_the_oversized_body() {
+    #[tokio::test]
+    async fn emergency_truncate_alone_latches_and_rewrites_the_oversized_body() {
         let dir = std::env::temp_dir().join(format!("bili-rust-emergency-{}", now_ms()));
         let policy = PrunePolicy {
             enabled: false,
             ..PrunePolicy::default()
         };
-        let store = Store::with_dir_and_policy(dir.clone(), policy);
+        let store = Store::with_dir_and_policy(dir.clone(), policy).await;
         let raw = "raw payload line\n".repeat(4_000);
         let mut messages = vec![Message::tool_result("m1", "Bash", "c1", &raw)];
         for index in 0..4 {
@@ -5190,16 +5542,16 @@ mod tests {
                 "recent",
             ));
         }
-        let prepared = store.prepare("emergency", 1_000, &messages, 1, None);
-        assert!(emergency_latched(&store, "emergency"));
+        let prepared = store.prepare("emergency", 1_000, &messages, 1, None).await;
+        assert!(emergency_latched(&store, "emergency").await);
         assert!(!text_of(&prepared, "m1").contains(&raw));
         assert!(text_of(&prepared, "m1").contains("[truncated for context space]"));
         assert!(!prepared.prune_triggered);
         let _ = fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn hysteresis_prune_alone_does_not_arm_the_truncate_latch() {
+    #[tokio::test]
+    async fn hysteresis_prune_alone_does_not_arm_the_truncate_latch() {
         let dir = std::env::temp_dir().join(format!("bili-rust-hysteresis-{}", now_ms()));
         let policy = PrunePolicy {
             enabled: true,
@@ -5210,23 +5562,25 @@ mod tests {
             tail_chars: 32,
             ..PrunePolicy::default()
         };
-        let store = Store::with_dir_and_policy(dir.clone(), policy);
+        let store = Store::with_dir_and_policy(dir.clone(), policy).await;
         let messages = vec![
             Message::tool_result("m1", "Bash", "c1", "q".repeat(100_000)),
             Message::text("m2", billion_context::Role::User, "tail"),
             Message::text("m3", billion_context::Role::User, "tail"),
             Message::text("m4", billion_context::Role::User, "tail"),
         ];
-        let prepared = store.prepare("hysteresis", 20_000, &messages, 20_000, None);
+        let prepared = store
+            .prepare("hysteresis", 20_000, &messages, 20_000, None)
+            .await;
         assert!(prepared.prune_triggered);
         assert_eq!(prepared.pruned_ids, vec!["m1".to_string()]);
         assert!(text_of(&prepared, "m1").starts_with("[artifact "));
-        assert!(!emergency_latched(&store, "hysteresis"));
+        assert!(!emergency_latched(&store, "hysteresis").await);
         let _ = fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn hysteresis_then_emergency_both_trigger_in_one_round() {
+    #[tokio::test]
+    async fn hysteresis_then_emergency_both_trigger_in_one_round() {
         let dir = std::env::temp_dir().join(format!("bili-rust-combined-{}", now_ms()));
         let policy = PrunePolicy {
             enabled: true,
@@ -5237,7 +5591,7 @@ mod tests {
             tail_chars: 16,
             ..PrunePolicy::default()
         };
-        let store = Store::with_dir_and_policy(dir.clone(), policy);
+        let store = Store::with_dir_and_policy(dir.clone(), policy).await;
         let mut messages = vec![
             Message::tool_call("m0", "Bash", "c1", "{}"),
             Message::tool_result("m1", "Bash", "c1", "tool payload ".repeat(4_000)),
@@ -5251,11 +5605,11 @@ mod tests {
                 "recent",
             ));
         }
-        let prepared = store.prepare("combined", 1_000, &messages, 1, None);
+        let prepared = store.prepare("combined", 1_000, &messages, 1, None).await;
         assert!(prepared.prune_triggered, "host Hysteresis must run");
         assert!(text_of(&prepared, "m1").starts_with("[artifact "));
         assert!(
-            emergency_latched(&store, "combined"),
+            emergency_latched(&store, "combined").await,
             "kernel emergency must run"
         );
         assert!(
@@ -5266,8 +5620,8 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn raw_resend_keeps_existing_stub_and_does_not_duplicate_artifact() {
+    #[tokio::test]
+    async fn raw_resend_keeps_existing_stub_and_does_not_duplicate_artifact() {
         let dir = std::env::temp_dir().join(format!("bili-rust-resend-{}", now_ms()));
         let policy = PrunePolicy {
             enabled: true,
@@ -5278,32 +5632,32 @@ mod tests {
             tail_chars: 16,
             ..PrunePolicy::default()
         };
-        let store = Store::with_dir_and_policy(dir.clone(), policy);
+        let store = Store::with_dir_and_policy(dir.clone(), policy).await;
         let messages = vec![
             Message::tool_call("m0", "Bash", "c1", "{}"),
             Message::tool_result("m1", "Bash", "c1", "raw payload ".repeat(5_000)),
             Message::text("m2", billion_context::Role::User, "tail"),
         ];
-        let first = store.prepare("resend", 1_000, &messages, 1, None);
+        let first = store.prepare("resend", 1_000, &messages, 1, None).await;
         assert!(first.prune_triggered);
         let stub = text_of(&first, "m1");
         assert!(stub.starts_with("[artifact "));
-        let second = store.prepare("resend", 1_000, &messages, 1, None);
+        let second = store.prepare("resend", 1_000, &messages, 1, None).await;
         assert_eq!(text_of(&second, "m1"), stub);
         assert!(text_of(&second, "m1").starts_with("[artifact "));
-        let status = store.status_json("resend").expect("status");
+        let status = store.status_json("resend").await.expect("status");
         assert_eq!(status["compaction"]["artifact_writes"], 1);
         let _ = fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn stale_latch_does_not_overwrite_a_stub() {
+    #[tokio::test]
+    async fn stale_latch_does_not_overwrite_a_stub() {
         let dir = std::env::temp_dir().join(format!("bili-rust-stale-{}", now_ms()));
         let policy = PrunePolicy {
             enabled: false,
             ..PrunePolicy::default()
         };
-        let store = Store::with_dir_and_policy(dir.clone(), policy);
+        let store = Store::with_dir_and_policy(dir.clone(), policy).await;
         let raw = "raw payload ".repeat(4_000);
         let mut messages = vec![Message::tool_result("m1", "Bash", "c1", &raw)];
         let mut tailed = vec![Message::tool_result("m1", "Bash", "c1", "")];
@@ -5312,8 +5666,8 @@ mod tests {
             messages.push(tail.clone());
             tailed.push(tail);
         }
-        let _ = store.prepare("stale", 1_000, &messages, 1, None);
-        assert!(emergency_latched(&store, "stale"));
+        let _ = store.prepare("stale", 1_000, &messages, 1, None).await;
+        assert!(emergency_latched(&store, "stale").await);
         let stub = format!(
             "[artifact a_0123456789abcdef01234567] source m1 (Bash, 123 bytes)\n{}",
             "st ub ".repeat(2_000)
@@ -5321,14 +5675,14 @@ mod tests {
         if let Content::ToolResult { content, .. } = &mut tailed[0].content {
             *content = stub.clone().into();
         }
-        let prepared = store.prepare("stale", 1_000, &tailed, 1, None);
+        let prepared = store.prepare("stale", 1_000, &tailed, 1, None).await;
         assert_eq!(text_of(&prepared, "m1"), stub);
-        assert!(!emergency_latched(&store, "stale"));
+        assert!(!emergency_latched(&store, "stale").await);
         let _ = fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn artifact_write_failure_with_truncate_pressure_leaves_no_stub() {
+    #[tokio::test]
+    async fn artifact_write_failure_with_truncate_pressure_leaves_no_stub() {
         let dir = std::env::temp_dir().join(format!("bili-rust-fail-both-{}", now_ms()));
         let policy = PrunePolicy {
             enabled: true,
@@ -5339,7 +5693,7 @@ mod tests {
             tail_chars: 16,
             ..PrunePolicy::default()
         };
-        let mut store = Store::with_dir_and_policy(dir.clone(), policy);
+        let mut store = Store::with_dir_and_policy(dir.clone(), policy).await;
         store.artifacts = Some(ArtifactStore::with_quota(&dir, 8));
         let mut messages = vec![
             Message::tool_call("m0", "Bash", "c1", "{}"),
@@ -5357,7 +5711,7 @@ mod tests {
                 "recent",
             ));
         }
-        let prepared = store.prepare("fail-both", 1_000, &messages, 1, None);
+        let prepared = store.prepare("fail-both", 1_000, &messages, 1, None).await;
         eprintln!("C2_TIMELINE 1 hysteresis_condition=true reason=high_watermark");
         assert!(
             prepared.prune_decision.triggered,
@@ -5376,7 +5730,7 @@ mod tests {
         );
         eprintln!("C2_TIMELINE 3 emergency_triggered=true latch=true");
         assert!(
-            emergency_latched(&store, "fail-both"),
+            emergency_latched(&store, "fail-both").await,
             "emergency must be triggered"
         );
         eprintln!("C2_TIMELINE 4 projection=m1_truncated_no_stub");
@@ -5390,7 +5744,7 @@ mod tests {
             "final projection must be the clipped view, not the raw body"
         );
         eprintln!("C2_TIMELINE 5 latch_after_prepare=true");
-        assert!(emergency_latched(&store, "fail-both"));
+        assert!(emergency_latched(&store, "fail-both").await);
         eprintln!("C2_TIMELINE 6 artifact_and_index_empty=true");
         assert_eq!(store.artifacts.as_ref().unwrap().stats().artifacts, 0);
         assert_eq!(
@@ -5414,11 +5768,11 @@ mod tests {
         assert!(audit.contains("quota_reject"), "{audit}");
         assert!(!audit.contains("raw payload"), "{audit}");
         eprintln!("C2_TIMELINE 8 repeated_prepare_stable=true");
-        let repeated = store.prepare("fail-both", 1_000, &messages, 2, None);
+        let repeated = store.prepare("fail-both", 1_000, &messages, 2, None).await;
         assert!(!repeated.prune_triggered);
         assert!(!text_of(&repeated, "m1").starts_with("[artifact "));
         assert!(text_of(&repeated, "m1").contains("[truncated for context space]"));
-        assert!(emergency_latched(&store, "fail-both"));
+        assert!(emergency_latched(&store, "fail-both").await);
         drop(store);
         eprintln!("C2_TIMELINE 9 restart_preserved=true");
         let mut reopened = Store::with_dir_and_policy(
@@ -5432,19 +5786,22 @@ mod tests {
                 tail_chars: 16,
                 ..PrunePolicy::default()
             },
-        );
+        )
+        .await;
         reopened.artifacts = Some(ArtifactStore::with_quota(&dir, 8));
-        let restarted = reopened.prepare("fail-both", 1_000, &messages, 1, None);
+        let restarted = reopened
+            .prepare("fail-both", 1_000, &messages, 1, None)
+            .await;
         assert!(!restarted.prune_triggered);
         assert!(!text_of(&restarted, "m1").starts_with("[artifact "));
         assert!(text_of(&restarted, "m1").contains("[truncated for context space]"));
-        assert!(emergency_latched(&reopened, "fail-both"));
+        assert!(emergency_latched(&reopened, "fail-both").await);
         assert_eq!(reopened.artifacts.as_ref().unwrap().stats().artifacts, 0);
         let _ = fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn restart_preserves_stub_and_truncate_state_without_dangling_ref() {
+    #[tokio::test]
+    async fn restart_preserves_stub_and_truncate_state_without_dangling_ref() {
         let dir = std::env::temp_dir().join(format!("bili-rust-restart-both-{}", now_ms()));
         let policy = PrunePolicy {
             enabled: true,
@@ -5465,12 +5822,16 @@ mod tests {
             ),
         ];
         {
-            let store = Store::with_dir_and_policy(dir.clone(), policy.clone());
-            let first = store.prepare("restart-both", 1_000, &messages, 1, None);
+            let store = Store::with_dir_and_policy(dir.clone(), policy.clone()).await;
+            let first = store
+                .prepare("restart-both", 1_000, &messages, 1, None)
+                .await;
             assert!(first.prune_triggered);
         }
-        let reopened = Store::with_dir_and_policy(dir.clone(), policy);
-        let second = reopened.prepare("restart-both", 1_000, &messages, 1, None);
+        let reopened = Store::with_dir_and_policy(dir.clone(), policy).await;
+        let second = reopened
+            .prepare("restart-both", 1_000, &messages, 1, None)
+            .await;
         assert!(text_of(&second, "m1").starts_with("[artifact "));
         assert!(
             !reopened
@@ -5490,8 +5851,8 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn combination_keeps_tool_call_and_result_paired() {
+    #[tokio::test]
+    async fn combination_keeps_tool_call_and_result_paired() {
         let dir = std::env::temp_dir().join(format!("bili-rust-pair-both-{}", now_ms()));
         let policy = PrunePolicy {
             enabled: true,
@@ -5502,7 +5863,7 @@ mod tests {
             tail_chars: 16,
             ..PrunePolicy::default()
         };
-        let store = Store::with_dir_and_policy(dir.clone(), policy);
+        let store = Store::with_dir_and_policy(dir.clone(), policy).await;
         let messages = vec![
             Message::tool_call("m0", "Bash", "c1", "{}"),
             Message::tool_result("m1", "Bash", "c1", "raw payload ".repeat(5_000)),
@@ -5512,7 +5873,7 @@ mod tests {
                 "text payload ".repeat(3_000),
             ),
         ];
-        let prepared = store.prepare("pair-both", 1_000, &messages, 1, None);
+        let prepared = store.prepare("pair-both", 1_000, &messages, 1, None).await;
         let call = prepared
             .messages
             .iter()
@@ -5533,12 +5894,12 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn persisted_stub_protects_its_artifact_across_restart_and_cleanup() {
+    #[tokio::test]
+    async fn persisted_stub_protects_its_artifact_across_restart_and_cleanup() {
         let dir = std::env::temp_dir().join(format!("bili-rust-protect-{}", now_ms()));
         let artifact_id;
         {
-            let store = Store::with_dir(dir.clone());
+            let store = Store::with_dir(dir.clone()).await;
             let artifacts = store.artifacts.as_ref().expect("artifact store");
             let live = artifacts
                 .put("protected payload", "m-src", None, Some("Bash"), None)
@@ -5556,32 +5917,36 @@ mod tests {
                     live.byte_len
                 ),
             )];
-            store.prepare("protect-key", 200_000, &messages, 1, None);
+            store
+                .prepare("protect-key", 200_000, &messages, 1, None)
+                .await;
             let report = store
                 .cleanup_artifacts(now_ms() + 1_000, 0)
+                .await
                 .expect("cleanup");
             assert!(report.protected_artifacts >= 1, "{report:?}");
             assert_eq!(report.expired_removed, 1);
             assert!(artifacts.info(&artifact_id).is_ok());
             assert!(artifacts.info(&dead.artifact_id).is_err());
         }
-        let reopened = Store::with_dir(dir.clone());
-        let protection = reopened.artifact_protection();
+        let reopened = Store::with_dir(dir.clone()).await;
+        let protection = reopened.artifact_protection().await;
         assert!(protection.complete);
         assert!(protection.artifact_ids.contains(&artifact_id));
         assert!(protection.message_ids.contains("m-stub"));
         let second = reopened
             .cleanup_artifacts(now_ms() + 10_000, 0)
+            .await
             .expect("restart cleanup");
         assert_eq!(second.expired_removed, 0);
         assert!(second.protected_artifacts >= 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn unreadable_session_snapshot_blocks_artifact_cleanup() {
+    #[tokio::test]
+    async fn unreadable_session_snapshot_blocks_artifact_cleanup() {
         let dir = std::env::temp_dir().join(format!("bili-rust-protect-corrupt-{}", now_ms()));
-        let store = Store::with_dir(dir.clone());
+        let store = Store::with_dir(dir.clone()).await;
         let artifacts = store.artifacts.as_ref().expect("artifact store");
         let meta = artifacts
             .put("must survive", "m1", None, Some("Bash"), None)
@@ -5589,6 +5954,7 @@ mod tests {
         fs::write(dir.join("broken-session.json"), b"{ not a snapshot").expect("corrupt snapshot");
         let err = store
             .cleanup_artifacts(now_ms() + 10_000, 0)
+            .await
             .expect_err("cleanup must refuse");
         assert!(err.contains("incomplete"), "{err}");
         assert!(artifacts.info(&meta.artifact_id).is_ok());
@@ -5603,7 +5969,7 @@ mod tests {
     /// would have: the tests need the ratio, not a huge literal body. A small
     /// window keeps the protected tail below the transcript, so the kernel
     /// still advertises foldable ranges.
-    fn prepared_at(key: &str, store: &Store, limit: u32, tokens: u32) {
+    async fn prepared_at(key: &str, store: &Store, limit: u32, tokens: u32) {
         let long = "The archive explains the deployment constraint in detail. ".repeat(90);
         let turn =
             |text: &str| json!({"role": "assistant", "content": [{"type": "text", "text": text}]});
@@ -5619,73 +5985,87 @@ mod tests {
             ]
         });
         let converted = crate::anthropic::to_core(&body).expect("valid test fixture");
-        store.prepare(key, limit, &converted.messages, 12_000, None);
-        store.with_entry(key, limit, |entry| entry.tokens = tokens);
+        store
+            .prepare(key, limit, &converted.messages, 12_000, None)
+            .await;
+        store
+            .with_entry(key, limit, |entry| entry.tokens = tokens)
+            .await;
     }
 
     /// A summary that passes every gate: dense bullets, no refs, no rule echo.
     const FALLBACK_SUMMARY: &str = "- Folded the deployment run: the archive script read three tables, wrote the JSON snapshot, and verified the ledger row.\n- Decision: keep the snapshot store and the proven ledger path; the export budget of 25 USD per run stays unchanged.\n- Next: rerun the audit after the store rename lands.";
 
-    #[test]
-    fn a_fallback_plan_needs_pressure_or_two_ignored_nudges() {
+    #[tokio::test]
+    async fn a_fallback_plan_needs_pressure_or_two_ignored_nudges() {
         let store = Store::new();
-        prepared_at("calm-live", &store, 200_000, 12_000);
+        prepared_at("calm-live", &store, 200_000, 12_000).await;
         assert!(
-            store.fallback_plan("calm-live").is_none(),
+            store.fallback_plan("calm-live").await.is_none(),
             "12% of the window and no ignored nudge is not a trigger"
         );
-        prepared_at("press-live", &store, 8_000, 7_300);
-        let plan = store.fallback_plan("press-live").expect("pressure plan");
+        prepared_at("press-live", &store, 8_000, 7_300).await;
+        let plan = store
+            .fallback_plan("press-live")
+            .await
+            .expect("pressure plan");
         assert_eq!(plan.reason, "pressure");
         assert!(!plan.ranges.is_empty(), "a plan must name a range");
         assert!(
-            store.fallback_plan("press-live").is_none(),
+            store.fallback_plan("press-live").await.is_none(),
             "one attempt in flight blocks the next one"
         );
-        prepared_at("nudge-live", &store, 200_000, 12_000);
-        store.with_entry("nudge-live", 200_000, |entry| {
-            entry.nudge_pending = true;
-            entry.metrics.nudge_ignored = 2;
-        });
+        prepared_at("nudge-live", &store, 200_000, 12_000).await;
+        store
+            .with_entry("nudge-live", 200_000, |entry| {
+                entry.nudge_pending = true;
+                entry.metrics.nudge_ignored = 2;
+            })
+            .await;
         let plan = store
             .fallback_plan("nudge-live")
+            .await
             .expect("two ignored nudges are a trigger");
         assert_eq!(plan.reason, "ignored_nudge");
     }
 
-    #[test]
-    fn has_foldable_ranges_answers_the_compaction_preflight_question() {
+    #[tokio::test]
+    async fn has_foldable_ranges_answers_the_compaction_preflight_question() {
         let store = Store::new();
         assert!(
-            !store.has_foldable_ranges("preflight-none"),
+            !store.has_foldable_ranges("preflight-none").await,
             "an unknown conversation has nothing to fold"
         );
-        prepared_at("preflight-live", &store, 8_000, 7_300);
+        prepared_at("preflight-live", &store, 8_000, 7_300).await;
         assert!(
-            store.has_foldable_ranges("preflight-live"),
+            store.has_foldable_ranges("preflight-live").await,
             "under pressure the range is foldable without a compress call"
         );
         let plan = store
             .fallback_plan("preflight-live")
+            .await
             .expect("pressure plan");
         assert!(!plan.ranges.is_empty());
         assert!(
-            !store.has_foldable_ranges("preflight-live"),
+            !store.has_foldable_ranges("preflight-live").await,
             "a planned fold owns the range until it lands or aborts"
         );
-        store.abort_fallback("preflight-live", "test");
+        store.abort_fallback("preflight-live", "test").await;
         assert!(
-            store.has_foldable_ranges("preflight-live"),
+            store.has_foldable_ranges("preflight-live").await,
             "an aborted plan releases the range for the next attempt"
         );
     }
 
-    #[test]
-    fn a_pressure_fallback_folds_the_oldest_range_without_a_tool_call() {
+    #[tokio::test]
+    async fn a_pressure_fallback_folds_the_oldest_range_without_a_tool_call() {
         let store = Store::new();
-        prepared_at("fold-live", &store, 8_000, 7_300);
-        let plan = store.fallback_plan("fold-live").expect("pressure plan");
-        let inputs = store.fallback_inputs("fold-live", &plan);
+        prepared_at("fold-live", &store, 8_000, 7_300).await;
+        let plan = store
+            .fallback_plan("fold-live")
+            .await
+            .expect("pressure plan");
+        let inputs = store.fallback_inputs("fold-live", &plan).await;
         assert_eq!(inputs.len(), 1, "one range, one summarizer input");
         assert!(
             !inputs[0].text.trim().is_empty(),
@@ -5699,9 +6079,13 @@ mod tests {
                 &[FALLBACK_SUMMARY.to_string()],
                 now_ms(),
             )
+            .await
             .expect("the attempt was in flight");
         assert!(text.contains("auto-fallback: auto:pressure"), "{text}");
-        let status = store.status_json("fold-live").expect("session exists");
+        let status = store
+            .status_json("fold-live")
+            .await
+            .expect("session exists");
         assert_eq!(status["blockCount"], 1);
         assert_eq!(status["compaction"]["fallback_attempts"], 1);
         assert_eq!(status["compaction"]["fallback_applied_blocks"], 1);
@@ -5715,31 +6099,40 @@ mod tests {
         );
         // One attempt per growth window: the next turn must not bill again.
         assert!(
-            store.fallback_plan("fold-live").is_none(),
+            store.fallback_plan("fold-live").await.is_none(),
             "the window holds the next attempt"
         );
-        store.with_entry("fold-live", 8_000, |entry| entry.requests += 3);
+        store
+            .with_entry("fold-live", 8_000, |entry| entry.requests += 3)
+            .await;
         assert!(
-            store.fallback_plan("fold-live").is_some(),
+            store.fallback_plan("fold-live").await.is_some(),
             "a grown window may try again"
         );
     }
 
-    #[test]
-    fn a_fallback_summary_that_echoes_the_rules_is_refused() {
+    #[tokio::test]
+    async fn a_fallback_summary_that_echoes_the_rules_is_refused() {
         let store = Store::new();
-        prepared_at("echo-auto", &store, 8_000, 7_300);
-        let plan = store.fallback_plan("echo-auto").expect("pressure plan");
+        prepared_at("echo-auto", &store, 8_000, 7_300).await;
+        let plan = store
+            .fallback_plan("echo-auto")
+            .await
+            .expect("pressure plan");
         let echo = "- Follow the rules: keep verbatim paths, name user intent with a ref, and list open objectives whenever a summary is written.";
         let text = store
             .apply_fallback("echo-auto", 8_000, plan, &[echo.to_string()], now_ms())
+            .await
             .expect("the attempt was in flight");
         assert!(text.contains("auto-fallback refused"), "{text}");
         assert!(
             text.contains("echoes the compression instructions"),
             "{text}"
         );
-        let status = store.status_json("echo-auto").expect("session exists");
+        let status = store
+            .status_json("echo-auto")
+            .await
+            .expect("session exists");
         assert_eq!(status["blockCount"], 0, "a refused summary folds nothing");
         assert_eq!(status["compaction"]["fallback_refused"], 1);
         assert_eq!(status["autoFallback"]["inFlight"], false);
@@ -5756,18 +6149,22 @@ mod tests {
                     &[FALLBACK_SUMMARY.to_string()],
                     now_ms()
                 )
+                .await
                 .is_some(),
             "no attempt is in flight"
         );
     }
 
-    #[test]
-    fn a_dead_summarizer_chain_releases_the_attempt_and_waits_one_window() {
+    #[tokio::test]
+    async fn a_dead_summarizer_chain_releases_the_attempt_and_waits_one_window() {
         let store = Store::new();
-        prepared_at("chain-live", &store, 8_000, 7_300);
-        assert!(store.fallback_plan("chain-live").is_some());
-        store.abort_fallback("chain-live", "no_chain");
-        let status = store.status_json("chain-live").expect("session exists");
+        prepared_at("chain-live", &store, 8_000, 7_300).await;
+        assert!(store.fallback_plan("chain-live").await.is_some());
+        store.abort_fallback("chain-live", "no_chain").await;
+        let status = store
+            .status_json("chain-live")
+            .await
+            .expect("session exists");
         assert_eq!(status["autoFallback"]["failures"], 1);
         assert_eq!(status["autoFallback"]["reason"], "no_chain:failed");
         assert_eq!(status["autoFallback"]["inFlight"], false);
@@ -5775,22 +6172,26 @@ mod tests {
             status["blockCount"], 0,
             "a dead chain must not change the view"
         );
-        assert!(store.fallback_plan("chain-live").is_none());
-        store.with_entry("chain-live", 8_000, |entry| entry.requests += 2);
+        assert!(store.fallback_plan("chain-live").await.is_none());
+        store
+            .with_entry("chain-live", 8_000, |entry| entry.requests += 2)
+            .await;
         assert!(
-            store.fallback_plan("chain-live").is_none(),
+            store.fallback_plan("chain-live").await.is_none(),
             "two requests is still inside the window"
         );
-        store.with_entry("chain-live", 8_000, |entry| entry.requests += 1);
+        store
+            .with_entry("chain-live", 8_000, |entry| entry.requests += 1)
+            .await;
         assert!(
-            store.fallback_plan("chain-live").is_some(),
+            store.fallback_plan("chain-live").await.is_some(),
             "three requests opens a new window"
         );
     }
 
     // ---- P2: fold archives and explicit raw retrieval -------------------
 
-    fn archive_test_store() -> (Store, PathBuf) {
+    async fn archive_test_store() -> (Store, PathBuf) {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -5799,7 +6200,7 @@ mod tests {
             now_ms(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        (Store::with_dir(dir.clone()), dir)
+        (Store::with_dir(dir.clone()).await, dir)
     }
 
     fn six_long_messages() -> Vec<Message> {
@@ -5819,20 +6220,27 @@ mod tests {
             .messages
     }
 
-    #[test]
-    fn a_landed_fold_archives_the_raw_span_and_retrieve_raw_serves_it() {
-        let (store, dir) = archive_test_store();
+    #[tokio::test]
+    async fn a_landed_fold_archives_the_raw_span_and_retrieve_raw_serves_it() {
+        let (store, dir) = archive_test_store().await;
         let messages = six_long_messages();
-        store.prepare("archive-live", 200_000, &messages, 30_000, None);
+        store
+            .prepare("archive-live", 200_000, &messages, 30_000, None)
+            .await;
         let summary = "- Folded the deployment run: three config rows moved, the rejected vendor choice and the exact path stay recorded.";
-        let (text, outcome, _) = store.tool(
-            "archive-live",
-            200_000,
-            "compress",
-            &json!({"ranges": [{"start": "m00002", "end": "m00003", "summary": summary}]}),
-        );
+        let (text, outcome, _) = store
+            .tool(
+                "archive-live",
+                200_000,
+                "compress",
+                &json!({"ranges": [{"start": "m00002", "end": "m00003", "summary": summary}]}),
+            )
+            .await;
         assert_eq!(outcome, Some("applied"), "{text}");
-        let status = store.status_json("archive-live").expect("session exists");
+        let status = store
+            .status_json("archive-live")
+            .await
+            .expect("session exists");
         assert_eq!(status["compaction"]["fold_archive_written"], 1, "{status}");
         let archive = &status["foldArchives"][0];
         let block = archive["block"].as_str().expect("block id");
@@ -5843,19 +6251,24 @@ mod tests {
         );
 
         // The block id is enough to reach the original without a live ref.
-        let (text, outcome, _) = store.tool(
-            "archive-live",
-            200_000,
-            "retrieve_raw",
-            &json!({"block": block}),
-        );
+        let (text, outcome, _) = store
+            .tool(
+                "archive-live",
+                200_000,
+                "retrieve_raw",
+                &json!({"block": block}),
+            )
+            .await;
         assert_eq!(outcome, Some("success"), "{text}");
         assert!(text.contains("bytes stored"), "{text}");
         assert!(
             text.contains("The archive explains the deployment constraint"),
             "the raw text comes back: {text}"
         );
-        let status = store.status_json("archive-live").expect("session exists");
+        let status = store
+            .status_json("archive-live")
+            .await
+            .expect("session exists");
         assert_eq!(status["compaction"]["retrieve_raw_calls"], 1);
         assert!(
             status["compaction"]["retrieve_raw_bytes"]
@@ -5865,12 +6278,14 @@ mod tests {
         );
 
         // The documented spelling: retrieve with mode=original, bounded by limit.
-        let (text, outcome, _) = store.tool(
-            "archive-live",
-            200_000,
-            "retrieve",
-            &json!({"refs": ["m00002"], "mode": "original", "limit": 512}),
-        );
+        let (text, outcome, _) = store
+            .tool(
+                "archive-live",
+                200_000,
+                "retrieve",
+                &json!({"refs": ["m00002"], "mode": "original", "limit": 512}),
+            )
+            .await;
         assert_eq!(outcome, Some("success"), "{text}");
         assert!(
             text.contains("nextOffset="),
@@ -5883,35 +6298,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn retrieve_raw_says_original_unavailable_without_an_archive() {
-        let (store, dir) = archive_test_store();
+    #[tokio::test]
+    async fn retrieve_raw_says_original_unavailable_without_an_archive() {
+        let (store, dir) = archive_test_store().await;
         let messages = six_long_messages();
-        store.prepare("raw-miss", 200_000, &messages, 30_000, None);
-        let (text, outcome, _) = store.tool(
-            "raw-miss",
-            200_000,
-            "retrieve_raw",
-            &json!({"refs": ["m00001"]}),
-        );
+        store
+            .prepare("raw-miss", 200_000, &messages, 30_000, None)
+            .await;
+        let (text, outcome, _) = store
+            .tool(
+                "raw-miss",
+                200_000,
+                "retrieve_raw",
+                &json!({"refs": ["m00001"]}),
+            )
+            .await;
         assert_eq!(outcome, Some("refused"), "{text}");
         assert!(text.contains("OriginalUnavailable"), "{text}");
-        let status = store.status_json("raw-miss").expect("session exists");
+        let status = store.status_json("raw-miss").await.expect("session exists");
         assert_eq!(status["compaction"]["retrieve_raw_unavailable"], 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn decompress_of_a_missing_block_names_original_unavailable() {
-        let (store, dir) = archive_test_store();
+    #[tokio::test]
+    async fn decompress_of_a_missing_block_names_original_unavailable() {
+        let (store, dir) = archive_test_store().await;
         let messages = six_long_messages();
-        store.prepare("decompress-miss", 200_000, &messages, 30_000, None);
-        let (text, outcome, _) = store.tool(
-            "decompress-miss",
-            200_000,
-            "decompress",
-            &json!({"blockId": "b99"}),
-        );
+        store
+            .prepare("decompress-miss", 200_000, &messages, 30_000, None)
+            .await;
+        let (text, outcome, _) = store
+            .tool(
+                "decompress-miss",
+                200_000,
+                "decompress",
+                &json!({"blockId": "b99"}),
+            )
+            .await;
         assert_eq!(outcome, Some("refused"), "{text}");
         assert!(text.contains("OriginalUnavailable"), "{text}");
         assert!(text.contains("Nothing was re-projected"), "{text}");
@@ -5935,19 +6358,21 @@ mod tests {
         entry.fold_in_flight = true;
     }
 
-    #[test]
-    fn a_replayed_compress_call_returns_the_same_exchange_without_folding_again() {
-        let (store, dir) = archive_test_store();
+    #[tokio::test]
+    async fn a_replayed_compress_call_returns_the_same_exchange_without_folding_again() {
+        let (store, dir) = archive_test_store().await;
         let messages = six_long_messages();
-        store.prepare("idem-live", 200_000, &messages, 30_000, None);
+        store
+            .prepare("idem-live", 200_000, &messages, 30_000, None)
+            .await;
         let args = json!({
             "ranges": [{"start": "m00002", "end": "m00003", "summary": P3_SUMMARY}],
             "tool_call_id": "call-77"
         });
-        let (first, outcome, blocks) = store.tool("idem-live", 200_000, "compress", &args);
+        let (first, outcome, blocks) = store.tool("idem-live", 200_000, "compress", &args).await;
         assert_eq!(outcome, Some("applied"), "{first}");
         assert_eq!(blocks, Some(1));
-        let (second, outcome, blocks) = store.tool("idem-live", 200_000, "compress", &args);
+        let (second, outcome, blocks) = store.tool("idem-live", 200_000, "compress", &args).await;
         assert_eq!(outcome, Some("success"), "{second}");
         assert!(second.contains("idempotent replay"), "{second}");
         assert_eq!(
@@ -5955,7 +6380,10 @@ mod tests {
             Some(1),
             "the replayed exchange keeps its block count"
         );
-        let status = store.status_json("idem-live").expect("session exists");
+        let status = store
+            .status_json("idem-live")
+            .await
+            .expect("session exists");
         assert_eq!(status["blockCount"], 1, "the view folded exactly once");
         assert_eq!(status["compaction"]["fold_applied"], 1);
         assert_eq!(status["compaction"]["idempotent_replays"], 1);
@@ -5964,52 +6392,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn an_open_fold_journal_refuses_the_next_fold_then_clears() {
-        let (store, dir) = archive_test_store();
+    #[tokio::test]
+    async fn an_open_fold_journal_refuses_the_next_fold_then_clears() {
+        let (store, dir) = archive_test_store().await;
         let messages = six_long_messages();
-        store.prepare("journal-live", 200_000, &messages, 30_000, None);
-        store.with_entry("journal-live", 200_000, |entry| {
-            open_journal(entry, Some("call-9".to_string()))
-        });
-        let (text, outcome, blocks) = store.tool(
-            "journal-live",
-            200_000,
-            "compress",
-            &json!({
-                "ranges": [{"start": "m00002", "end": "m00003", "summary": P3_SUMMARY}],
-                "tool_call_id": "call-10"
-            }),
-        );
+        store
+            .prepare("journal-live", 200_000, &messages, 30_000, None)
+            .await;
+        store
+            .with_entry("journal-live", 200_000, |entry| {
+                open_journal(entry, Some("call-9".to_string()))
+            })
+            .await;
+        let (text, outcome, blocks) = store
+            .tool(
+                "journal-live",
+                200_000,
+                "compress",
+                &json!({
+                    "ranges": [{"start": "m00002", "end": "m00003", "summary": P3_SUMMARY}],
+                    "tool_call_id": "call-10"
+                }),
+            )
+            .await;
         assert_eq!(outcome, Some("busy"), "{text}");
         assert_eq!(blocks, Some(0));
         assert!(text.contains("compress busy"), "{text}");
-        let status = store.status_json("journal-live").expect("session exists");
+        let status = store
+            .status_json("journal-live")
+            .await
+            .expect("session exists");
         assert_eq!(status["blockCount"], 0, "residue must not be folded over");
         assert_eq!(status["compaction"]["fold_busy_refused"], 1);
         assert_eq!(status["foldTxn"]["open"], 0, "the stale entry was closed");
         // The next turn runs on a clean journal.
-        let (text, outcome, _) = store.tool(
-            "journal-live",
-            200_000,
-            "compress",
-            &json!({"ranges": [{"start": "m00002", "end": "m00003", "summary": P3_SUMMARY}]}),
-        );
+        let (text, outcome, _) = store
+            .tool(
+                "journal-live",
+                200_000,
+                "compress",
+                &json!({"ranges": [{"start": "m00002", "end": "m00003", "summary": P3_SUMMARY}]}),
+            )
+            .await;
         assert_eq!(outcome, Some("applied"), "{text}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn an_open_journal_survives_a_restart_as_one_recovery_count() {
-        let (store, dir) = archive_test_store();
+    #[tokio::test]
+    async fn an_open_journal_survives_a_restart_as_one_recovery_count() {
+        let (store, dir) = archive_test_store().await;
         let messages = six_long_messages();
-        store.prepare("restart-live", 200_000, &messages, 30_000, None);
-        store.with_entry("restart-live", 200_000, |entry| {
-            open_journal(entry, Some("call-11".to_string()))
-        });
+        store
+            .prepare("restart-live", 200_000, &messages, 30_000, None)
+            .await;
+        store
+            .with_entry("restart-live", 200_000, |entry| {
+                open_journal(entry, Some("call-11".to_string()))
+            })
+            .await;
         drop(store);
-        let reopened = Store::with_dir(dir.clone());
-        let status = reopened.status_json("restart-live").expect("restored");
+        let reopened = Store::with_dir(dir.clone()).await;
+        let status = reopened
+            .status_json("restart-live")
+            .await
+            .expect("restored");
         assert_eq!(
             status["compaction"]["fold_journal_recovered"], 1,
             "{status}"
@@ -6023,19 +6469,26 @@ mod tests {
 
     // ---- Phase 3.3: explicit fresh-window reset ------------------------
 
-    #[test]
-    fn fresh_window_reset_keeps_tail_and_keeps_archived_originals_reachable() {
-        let (store, dir) = archive_test_store();
+    #[tokio::test]
+    async fn fresh_window_reset_keeps_tail_and_keeps_archived_originals_reachable() {
+        let (store, dir) = archive_test_store().await;
         let messages = six_long_messages();
-        store.prepare("reset-live", 200_000, &messages, 30_000, None);
-        let (text, outcome, _) = store.tool(
-            "reset-live",
-            200_000,
-            "compress",
-            &json!({"ranges": [{"start": "m00002", "end": "m00003", "summary": P3_SUMMARY}]}),
-        );
+        store
+            .prepare("reset-live", 200_000, &messages, 30_000, None)
+            .await;
+        let (text, outcome, _) = store
+            .tool(
+                "reset-live",
+                200_000,
+                "compress",
+                &json!({"ranges": [{"start": "m00002", "end": "m00003", "summary": P3_SUMMARY}]}),
+            )
+            .await;
         assert_eq!(outcome, Some("applied"), "{text}");
-        let status = store.status_json("reset-live").expect("session exists");
+        let status = store
+            .status_json("reset-live")
+            .await
+            .expect("session exists");
         let artifact = status["foldArchives"][0]["artifact"]
             .as_str()
             .expect("archive artifact")
@@ -6044,19 +6497,24 @@ mod tests {
             .as_str()
             .expect("archive block")
             .to_string();
-        let (text, outcome, _) = store.tool(
-            "reset-live",
-            200_000,
-            "reset_window",
-            &json!({"reason": "deployment brief changed", "keepRecent": 4}),
-        );
+        let (text, outcome, _) = store
+            .tool(
+                "reset-live",
+                200_000,
+                "reset_window",
+                &json!({"reason": "deployment brief changed", "keepRecent": 4}),
+            )
+            .await;
         assert_eq!(outcome, Some("success"), "{text}");
         assert!(text.contains("fresh window reset"), "{text}");
         assert!(
             text.contains(&artifact),
             "the reset receipt must name the archived original: {text}"
         );
-        let status = store.status_json("reset-live").expect("session exists");
+        let status = store
+            .status_json("reset-live")
+            .await
+            .expect("session exists");
         assert_eq!(status["blockCount"], 0, "folds dropped: {status}");
         assert_eq!(status["freshWindow"]["resets"], 1, "{status}");
         assert_eq!(
@@ -6069,20 +6527,24 @@ mod tests {
             "block addressing is gone with the old window: {status}"
         );
         // The archived span survives the reset; the receipt is the ownership proof.
-        let (raw, outcome, _) = store.tool(
-            "reset-live",
-            200_000,
-            "artifact_read",
-            &json!({"artifact_id": artifact, "limit": 512}),
-        );
+        let (raw, outcome, _) = store
+            .tool(
+                "reset-live",
+                200_000,
+                "artifact_read",
+                &json!({"artifact_id": artifact, "limit": 512}),
+            )
+            .await;
         assert_eq!(outcome, Some("success"), "{raw}");
         // The dropped block id no longer resolves in the new window.
-        let (raw, outcome, _) = store.tool(
-            "reset-live",
-            200_000,
-            "decompress",
-            &json!({"blockId": block}),
-        );
+        let (raw, outcome, _) = store
+            .tool(
+                "reset-live",
+                200_000,
+                "decompress",
+                &json!({"blockId": block}),
+            )
+            .await;
         assert_eq!(outcome, Some("refused"), "{raw}");
         assert!(raw.contains("OriginalUnavailable"), "{raw}");
         let _ = std::fs::remove_dir_all(dir);
@@ -6090,30 +6552,37 @@ mod tests {
 
     // ---- Phase 3.1: speculative folds --------------------------------
 
-    #[test]
-    fn speculation_folds_consumed_blocks_only_when_the_generation_still_matches() {
-        let (store, dir) = archive_test_store();
+    #[tokio::test]
+    async fn speculation_folds_consumed_blocks_only_when_the_generation_still_matches() {
+        let (store, dir) = archive_test_store().await;
         let messages = six_long_messages();
-        store.prepare(
-            "spec-live",
-            100_000,
-            &messages,
-            30_000,
-            Some("probe-model".to_string()),
-        );
-        let (text, outcome, _) = store.tool(
-            "spec-live",
-            100_000,
-            "compress",
-            &json!({"ranges": [{"start": "m00002", "end": "m00003", "summary": P3_SUMMARY}]}),
-        );
+        store
+            .prepare(
+                "spec-live",
+                100_000,
+                &messages,
+                30_000,
+                Some("probe-model".to_string()),
+            )
+            .await;
+        let (text, outcome, _) = store
+            .tool(
+                "spec-live",
+                100_000,
+                "compress",
+                &json!({"ranges": [{"start": "m00002", "end": "m00003", "summary": P3_SUMMARY}]}),
+            )
+            .await;
         assert_eq!(outcome, Some("applied"), "{text}");
         // Put the conversation in the 45–75% band without another request.
-        store.with_entry("spec-live", 100_000, |entry| {
-            entry.tokens = 60_000;
-        });
+        store
+            .with_entry("spec-live", 100_000, |entry| {
+                entry.tokens = 60_000;
+            })
+            .await;
         let plan = store
             .speculation_plan("spec-live")
+            .await
             .expect("band + block should open a candidate");
         assert_eq!(plan.blocks.len(), 1, "{plan:?}");
         assert!(plan.signatures[0].contains("T1"), "{plan:?}");
@@ -6123,46 +6592,61 @@ mod tests {
         ];
         let note = store
             .apply_speculation("spec-live", 100_000, plan, &summaries, now_ms())
+            .await
             .expect("an adopted candidate answers");
         assert!(note.contains("adopted"), "{note}");
-        let status = store.status_json("spec-live").expect("session exists");
+        let status = store
+            .status_json("spec-live")
+            .await
+            .expect("session exists");
         assert_eq!(status["speculation"]["started"], 1, "{status}");
         assert_eq!(status["speculation"]["adopted"], 1, "{status}");
         assert_eq!(status["speculation"]["discarded"], 0, "{status}");
         // A second candidate that changes under the lock must be discarded.
-        store.with_entry("spec-live", 100_000, |entry| {
-            entry.requests += 4;
-            entry.speculation_last_requests = Some(entry.requests.saturating_sub(4));
-        });
+        store
+            .with_entry("spec-live", 100_000, |entry| {
+                entry.requests += 4;
+                entry.speculation_last_requests = Some(entry.requests.saturating_sub(4));
+            })
+            .await;
         // Folding the only T1 block left no T1 target: fold another range so a
         // fresh candidate exists to drift from.
-        let (text, outcome, _) = store.tool(
-            "spec-live",
-            100_000,
-            "compress",
-            &json!({"ranges": [{"start": "m00004", "end": "m00005", "summary": P3_SUMMARY}]}),
-        );
+        let (text, outcome, _) = store
+            .tool(
+                "spec-live",
+                100_000,
+                "compress",
+                &json!({"ranges": [{"start": "m00004", "end": "m00005", "summary": P3_SUMMARY}]}),
+            )
+            .await;
         assert_eq!(outcome, Some("applied"), "{text}");
         let plan = store
             .speculation_plan("spec-live")
+            .await
             .expect("cooldown elapsed, another candidate opens");
         let block = BlockId::parse(plan.blocks[0].as_str()).expect("planned block parses");
-        store.with_entry("spec-live", 100_000, |entry| {
-            if let Some(block) = entry
-                .session
-                .state_mut()
-                .blocks
-                .iter_mut()
-                .find(|candidate| candidate.id == block)
-            {
-                block.summary.push_str(" (drifted)");
-            }
-        });
+        store
+            .with_entry("spec-live", 100_000, |entry| {
+                if let Some(block) = entry
+                    .session
+                    .state_mut()
+                    .blocks
+                    .iter_mut()
+                    .find(|candidate| candidate.id == block)
+                {
+                    block.summary.push_str(" (drifted)");
+                }
+            })
+            .await;
         let note = store
             .apply_speculation("spec-live", 100_000, plan, &summaries, now_ms())
+            .await
             .expect("a discarded candidate still answers");
         assert!(note.contains("discarded"), "{note}");
-        let status = store.status_json("spec-live").expect("session exists");
+        let status = store
+            .status_json("spec-live")
+            .await
+            .expect("session exists");
         assert_eq!(status["speculation"]["adopted"], 1, "{status}");
         assert_eq!(status["speculation"]["discarded"], 1, "{status}");
         assert_eq!(
@@ -6174,8 +6658,8 @@ mod tests {
 
     // ---- Phase 3.2: per-model policy ---------------------------------
 
-    #[test]
-    fn model_policy_resolves_exact_then_case_insensitive_windows() {
+    #[tokio::test]
+    async fn model_policy_resolves_exact_then_case_insensitive_windows() {
         let config = r#"{
             "modelPolicies": {
                 "claude-sonnet-4": {"contextWindow": 200000},
@@ -6210,59 +6694,69 @@ mod tests {
         assert_eq!(tight.max_summary_length, Some(9_000));
     }
 
-    #[test]
-    fn model_policy_compress_knobs_reach_the_compress_path() {
-        let (store, dir) = archive_test_store();
+    #[tokio::test]
+    async fn model_policy_compress_knobs_reach_the_compress_path() {
+        let (store, dir) = archive_test_store().await;
         let messages = six_long_messages();
-        store.prepare("policy-live", 200_000, &messages, 30_000, None);
+        store
+            .prepare("policy-live", 200_000, &messages, 30_000, None)
+            .await;
         // A policy raising the minimum makes a span that normally folds refuse.
-        store.apply_model_policy(
-            "policy-live",
-            200_000,
-            &ModelPolicy {
-                context_window: Some(300_000),
-                min_compress_range: Some(500_000),
-                max_summary_length: Some(9_000),
-            },
-        );
-        let (text, outcome, _) = store.tool(
-            "policy-live",
-            200_000,
-            "compress",
-            &json!({"ranges": [{"start": "m00002", "end": "m00003", "summary": P3_SUMMARY}]}),
-        );
+        store
+            .apply_model_policy(
+                "policy-live",
+                200_000,
+                &ModelPolicy {
+                    context_window: Some(300_000),
+                    min_compress_range: Some(500_000),
+                    max_summary_length: Some(9_000),
+                },
+            )
+            .await;
+        let (text, outcome, _) = store
+            .tool(
+                "policy-live",
+                200_000,
+                "compress",
+                &json!({"ranges": [{"start": "m00002", "end": "m00003", "summary": P3_SUMMARY}]}),
+            )
+            .await;
         assert_eq!(outcome, Some("refused"), "{text}");
         assert!(text.contains("too small"), "policy minimum applied: {text}");
-        assert_eq!(status_block_count(&store, "policy-live"), 0);
+        assert_eq!(status_block_count(&store, "policy-live").await, 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    fn status_block_count(store: &Store, key: &str) -> u64 {
+    async fn status_block_count(store: &Store, key: &str) -> u64 {
         store
             .status_json(key)
+            .await
             .and_then(|status| status["blockCount"].as_u64())
             .unwrap_or(u64::MAX)
     }
 
     // ---- Task 2: automatic summary budget -------------------------------
 
-    #[test]
-    fn a_refused_budget_releases_the_fallback_and_never_folds() {
+    #[tokio::test]
+    async fn a_refused_budget_releases_the_fallback_and_never_folds() {
         let store = Store::new();
-        prepared_at("budget-fallback", &store, 8_000, 7_300);
-        assert!(store.fallback_plan("budget-fallback").is_some());
+        prepared_at("budget-fallback", &store, 8_000, 7_300).await;
+        assert!(store.fallback_plan("budget-fallback").await.is_some());
         // Pretend the session already spent its whole automatic budget; the
         // fallback must release its in-flight flag instead of staying stuck.
-        store.with_entry("budget-fallback", 8_000, |entry| {
-            entry.summary_budget.calls = 2;
-            entry.metrics.fallback_attempts += 1;
-        });
+        store
+            .with_entry("budget-fallback", 8_000, |entry| {
+                entry.summary_budget.calls = 2;
+                entry.metrics.fallback_attempts += 1;
+            })
+            .await;
         let refusal = store
             .reserve_summary_call("budget-fallback", false, 2, 16)
+            .await
             .expect_err("budget is exhausted");
         assert!(refusal.contains("exhausted"), "{refusal}");
-        store.abort_fallback("budget-fallback", "budget");
-        let status = store.status_json("budget-fallback").expect("status");
+        store.abort_fallback("budget-fallback", "budget").await;
+        let status = store.status_json("budget-fallback").await.expect("status");
         assert_eq!(status["autoFallback"]["inFlight"], false);
         assert_eq!(status["summaryBudget"]["calls"], 2);
         assert_eq!(status["summaryBudget"]["refused"], 1);
@@ -6270,29 +6764,33 @@ mod tests {
         assert_eq!(status["blockCount"], 0, "a refusal never lands a fold");
         // Ordinary dialogue is not gated: a manual compress still runs after the
         // automatic budget is gone.
-        let (text, outcome, _) = store.tool(
-            "budget-fallback",
-            8_000,
-            "compress",
-            &json!({"ranges": [{"start": "m00002", "end": "m00003", "summary": P3_SUMMARY}]}),
-        );
+        let (text, outcome, _) = store
+            .tool(
+                "budget-fallback",
+                8_000,
+                "compress",
+                &json!({"ranges": [{"start": "m00002", "end": "m00003", "summary": P3_SUMMARY}]}),
+            )
+            .await;
         assert_eq!(outcome, Some("applied"), "{text}");
-        assert_eq!(status_block_count(&store, "budget-fallback"), 1);
+        assert_eq!(status_block_count(&store, "budget-fallback").await, 1);
         assert_eq!(
             status["summaryBudget"]["calls"], 2,
             "manual work spends no budget"
         );
     }
 
-    #[test]
-    fn reserved_calls_and_real_usage_are_charged_to_the_budget() {
+    #[tokio::test]
+    async fn reserved_calls_and_real_usage_are_charged_to_the_budget() {
         let store = Store::new();
-        prepared_at("budget-usage", &store, 8_000, 4_000);
+        prepared_at("budget-usage", &store, 8_000, 4_000).await;
         store
             .reserve_summary_call("budget-usage", false, 4, 2)
+            .await
             .expect("first automatic call");
         store
             .reserve_summary_call("budget-usage", true, 4, 2)
+            .await
             .expect("first speculative call");
         let batch = crate::summarizer::SummaryBatch {
             summaries: vec!["- one fact".to_string()],
@@ -6303,8 +6801,10 @@ mod tests {
         };
         // The reservation covers the first dispatch; the second fallback target
         // is charged here together with provider (or estimated) usage.
-        store.record_summary_usage("budget-usage", true, &batch);
-        let status = store.status_json("budget-usage").expect("status");
+        store
+            .record_summary_usage("budget-usage", true, &batch)
+            .await;
+        let status = store.status_json("budget-usage").await.expect("status");
         assert_eq!(status["summaryBudget"]["calls"], 3);
         assert_eq!(status["summaryBudget"]["speculationCalls"], 2);
         assert_eq!(status["summaryBudget"]["inputTokens"], 120);
@@ -6312,8 +6812,9 @@ mod tests {
         assert_eq!(status["summaryBudget"]["estimatedCalls"], 1);
         let refusal = store
             .reserve_summary_call("budget-usage", true, 4, 2)
+            .await
             .expect_err("the speculation sub-budget is spent");
         assert!(refusal.contains("speculation budget"), "{refusal}");
-        assert_eq!(status_block_count(&store, "budget-usage"), 0);
+        assert_eq!(status_block_count(&store, "budget-usage").await, 0);
     }
 }
